@@ -118,8 +118,10 @@ function Assert-Output($partial, $info, $kept, $target, $length) {
     $want = "วิดีโอ $($info.Pictures) เสียง $($kept.Count) ซับ $($info.SubtitleCodecs.Count)"
     if ($got -ne $want) { throw "แทร็กไม่ครบ: $got จาก $want" }
     if ($done.Width -ne $target.Width -or $done.Height -ne $target.Height) { throw "ขนาดภาพผิด: $($done.Width)x$($done.Height) ต้องเป็น $($target.Width)x$($target.Height)" }
-    $off = [math]::Abs($done.Seconds - $length)
-    if ($off -gt $(if ($Sample) { 10 } else { 2 })) { throw ('ความยาวต่างจากต้นฉบับ {0:n1} วินาที' -f $off) }
+    $end = Get-PictureEnd $partial $done
+    if ($null -eq $end) { throw 'อ่านความยาวภาพของไฟล์ที่ได้ไม่ออก' }
+    $off = [math]::Abs($end - $length)
+    if ($off -gt 2) { throw ('ความยาวภาพต่างจากต้นฉบับ {0:n1} วินาที' -f $off) }
 }
 
 # แปลงหนึ่งไฟล์ คืนผลเป็น hashtable (message, out, ตัวเลขเทียบ); ทำไม่ได้ให้ throw ข้อความที่ผู้ใช้อ่านรู้เรื่อง
@@ -152,7 +154,9 @@ function Convert-File($file) {
         try {
             & $ffmpeg @ffargs | Out-Host
             if ($LASTEXITCODE -ne 0) { throw 'ffmpeg ทำงานไม่สำเร็จ' }
-            Assert-Output $partial $info $kept $target $length
+            $pictureLength = if ($seek) { $length } else { Get-PictureEnd $file.FullName $info }
+            if ($null -eq $pictureLength) { $pictureLength = $length }
+            Assert-Output $partial $info $kept $target $pictureLength
             Move-Item -LiteralPath $partial -Destination $out
         }
         finally { if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial } }

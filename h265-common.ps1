@@ -41,7 +41,7 @@ function Read-Video($file) {
     if ($main.codec_name -in 'hevc', 'av1') { $notes += "เป็น $codec อยู่แล้ว" }
     if ($main.side_data_list | Where-Object { $_.side_data_type -like 'DOVI*' }) { $notes += 'มี Dolby Vision ซึ่งอาจหายไป' }
     [pscustomobject]@{
-        Seconds = [double]$media.format.duration
+        Seconds = [double]$media.format.duration; Start = [double]$media.format.start_time
         Fps = $(if ([double]$rate[1]) { [double]$rate[0] / [double]$rate[1] } else { 25 })
         Width = $(if ($turned) { [int]$main.height } else { [int]$main.width })
         Height = $(if ($turned) { [int]$main.width } else { [int]$main.height })
@@ -64,6 +64,17 @@ function Read-Video($file) {
                 }
             })
     }
+}
+
+# วินาทีที่ภาพจบ นับจากต้นไฟล์ หรือ $null ถ้าอ่านไม่ได้; ความยาวทั้งไฟล์ใช้แทนไม่ได้ เพราะนับตามแทร็กที่ยาวสุด
+function Get-PictureEnd($file, $info) {
+    $from = [math]::Max(0, [int]($info.Start + $info.Seconds - 30))
+    $end = $null
+    foreach ($line in & $ffprobe -v error -select_streams V:0 -read_intervals "$from%" -show_entries packet=pts_time,dts_time -of csv=p=0 $file) {
+        $time = $line.Split(',') | Where-Object { $_ -and $_ -ne 'N/A' } | Select-Object -First 1
+        if ($time -and ($null -eq $end -or [double]$time -gt $end)) { $end = [double]$time }
+    }
+    if ($null -ne $end) { $end - $info.Start + 1 / $info.Fps }
 }
 
 # บิตต่อวินาทีของแต่ละแทร็กที่ไม่ใช่ภาพ วัดจาก 12 ช่วงทั่วเรื่อง
