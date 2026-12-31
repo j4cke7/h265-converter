@@ -8,6 +8,7 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [void][Native.Win]::SetProcessDPIAware()
 [Windows.Forms.Application]::EnableVisualStyles()
 . (Join-Path $PSScriptRoot 'h265-common.ps1')
+. (Join-Path $PSScriptRoot 'theme.ps1')
 $engine = Join-Path $PSScriptRoot 'to-h265.ps1'
 $ui = @{ File = $null; Loading = $false }  # ข้อมูลไฟล์ที่ช่องตัวเลือกกำลังแสดง
 $qualities = @(
@@ -44,10 +45,14 @@ function Add-Control($type, $text, $x, $y, $w, $h, $anchor = 'Top,Left') {
 $addButton = Add-Control Button 'เพิ่มไฟล์...' 16 14 120 34
 $removeButton = Add-Control Button 'เอาออก' 144 14 100 34
 $hint = Add-Control Label 'หรือลากไฟล์/โฟลเดอร์มาวางที่นี่ได้เลย' 258 21 400 24
+$countLabel = Add-Control Label '' 664 21 180 24 'Top,Right'
+$countLabel.TextAlign = 'TopRight'
 
 $list = Add-Control ListView '' 16 58 828 130 'Top,Bottom,Left,Right'
 $list.View = 'Details'; $list.FullRowSelect = $true; $list.HideSelection = $false; $list.ShowItemToolTips = $true
-foreach ($col in @('ไฟล์', 330), @('ขนาด', 80), @('ความยาว', 80), @('ชนิดเดิม', 90), @('สถานะ', 235)) { [void]$list.Columns.Add($col[0], $col[1]) }
+foreach ($col in @('ไฟล์', 278), @('ขนาด', 80), @('ความยาว', 80), @('ชนิดเดิม', 90), @('สถานะ', 235), @('ที่', 40)) { [void]$list.Columns.Add($col[0], $col[1]) }
+# เลขแถวเก็บเป็นช่องสุดท้ายแต่แสดงหน้าสุด ชื่อไฟล์จึงยังเป็นข้อความหลักของแถว
+$list.Columns[5].DisplayIndex = 0; $list.Columns[5].TextAlign = 'Right'
 
 $bySize = Add-Control RadioButton 'กำหนดขนาดต่อไฟล์' 16 196 170 28 'Bottom,Left'
 $sizeBox = Add-Control NumericUpDown '' 190 196 80 28 'Bottom,Left'
@@ -59,7 +64,7 @@ $qualityBox.DropDownStyle = 'DropDownList'
 [void]$qualityBox.Items.AddRange(@($qualities.Name))
 $qualityBox.SelectedIndex = 1
 $noteLabel = Add-Control Label '' 16 228 828 82 'Bottom,Left,Right'
-$noteLabel.BackColor = [Drawing.Color]::FromArgb(255, 250, 230); $noteLabel.Padding = New-Object Windows.Forms.Padding 8, 6, 8, 4
+$noteLabel.Padding = New-Object Windows.Forms.Padding 8, 6, 8, 4
 $byQuality.Checked = $true; $sizeBox.Enabled = $false
 $bySize.Add_CheckedChanged({ $sizeBox.Enabled = $bySize.Checked; $qualityBox.Enabled = -not $bySize.Checked; Reset-Results })
 $sizeBox.Add_ValueChanged({ Reset-Results })
@@ -83,7 +88,6 @@ $outBox.ReadOnly = $true; $outBox.Text = 'ข้างไฟล์ต้นฉ�
 $outButton = Add-Control Button 'เปลี่ยน...' 708 478 136 32 'Bottom,Right'
 
 $keep = Add-Control Label 'ไฟล์เดิมไม่ถูกลบหรือแก้ไข ไฟล์ใหม่ชื่อลงท้าย .h265.mkv เก็บเสียงแทร็กที่ติ๊กไว้และซับทั้งหมด ดูไฟล์ใหม่ให้พอใจก่อน แล้วค่อยลบไฟล์เดิมเอง' 16 516 828 22 'Bottom,Left,Right'
-$keep.ForeColor = [Drawing.Color]::DimGray
 $table = Add-Control ListView '' 16 540 828 144 'Bottom,Left,Right'
 $table.View = 'Details'; $table.FullRowSelect = $true; $table.HeaderStyle = 'Nonclickable'
 foreach ($col in @('เทียบผล', 240), @('ต้นฉบับ', 150), @('ไฟล์ใหม่', 190), @('ต่างกัน', 235)) { [void]$table.Columns.Add($col[0], $col[1]) }
@@ -249,6 +253,10 @@ function Update-Table {
 }
 
 # ---------- รายการไฟล์ ----------
+function Update-Numbers {
+    foreach ($row in $list.Items) { $row.SubItems[5].Text = "$($row.Index + 1)" }
+    $countLabel.Text = "รวม $($list.Items.Count) ไฟล์"
+}
 function Add-Files($paths) {
     $form.Cursor = 'WaitCursor'
     $files = foreach ($p in $paths) {
@@ -262,7 +270,7 @@ function Add-Files($paths) {
         $info = Read-Video $file.FullName
         $note = if (-not $info) { 'อ่านไฟล์ไม่ได้' } elseif ($info.Warning) { $info.Warning } else { 'รอ' }
         $time = if ($info) { [TimeSpan]::FromSeconds([int]$info.Seconds).ToString() } else { '-' }
-        $row = New-Object Windows.Forms.ListViewItem (, [string[]]($file.Name, ('{0:n1} GB' -f ($file.Length / 1e9)), $time, $(if ($info) { $info.Codec } else { '-' }), $note))
+        $row = New-Object Windows.Forms.ListViewItem (, [string[]]($file.Name, ('{0:n1} GB' -f ($file.Length / 1e9)), $time, $(if ($info) { $info.Codec } else { '-' }), $note, ''))
         $row.ToolTipText = $file.FullName
         $row.Tag = @{ Path = $file.FullName; Name = $file.Name; Bytes = $file.Length; Info = $info; Note = $note; Result = $null
             Rates = $(if ($info) { Measure-Tracks $file.FullName $info })
@@ -272,6 +280,7 @@ function Add-Files($paths) {
     }
     $form.Cursor = 'Default'
     $bar.Value = 0; $status.Text = 'พร้อมใช้งาน'
+    Update-Numbers
     Update-View
 }
 
@@ -387,7 +396,7 @@ $addButton.Add_Click({
     $d.Filter = 'วิดีโอ|' + (($videoTypes | ForEach-Object { "*$_" }) -join ';') + '|ทุกไฟล์|*.*'
     if ($d.ShowDialog($form) -eq 'OK') { Add-Files $d.FileNames }
 })
-$removeButton.Add_Click({ foreach ($row in @($list.SelectedItems)) { $list.Items.Remove($row) }; Update-View })
+$removeButton.Add_Click({ foreach ($row in @($list.SelectedItems)) { $list.Items.Remove($row) }; Update-Numbers; Update-View })
 $list.Add_SelectedIndexChanged({ Update-View })
 $resBox.Add_SelectedIndexChanged({ Reset-Results })
 $audioList.Add_ItemCheck({
@@ -418,7 +427,16 @@ $form.Add_FormClosing({
         if (Confirm-User 'กำลังแปลงอยู่ ปิดโปรแกรมแล้วไฟล์ที่ทำค้างจะถูกลบ ปิดเลยไหม?') { $timer.Stop(); Stop-Conversion; Complete-Row } else { $_.Cancel = $true }
     }
 })
+function Update-Theme {
+    $colors = Set-FormTheme $form
+    $noteLabel.BackColor = $colors.Note
+    $keep.ForeColor = $colors.Dim
+}
 $form.ResumeLayout($false)
+Update-Theme
+$themeWatcher = New-Object ThemeWatcher $form.Handle
+$themeWatcher.Add_Changed({ Update-Theme })
+Update-Numbers
 Update-View
 if (-not $ffmpeg -or -not $ffprobe) { Show-Error "ไม่พบ ffmpeg ทั้งใน PATH และ $HOME\Tools"; return }
 if (-not $NoShow) { [void]$form.ShowDialog() }
