@@ -157,18 +157,27 @@ function Get-FfmpegArguments($file, $info, $kept, $target, $cut, $rate, $partial
         @('-fps_mode', 'passthrough', $partial)
 }
 
-# ไฟล์ที่ได้ต้องมีแทร็ก ขนาดภาพ และความยาวตามที่ตั้งใจ
-function Assert-Output($partial, $info, $kept, $target, $length) {
+# ข้อความบอกว่าไฟล์ที่ได้ผิดจากที่ตั้งใจตรงไหน หรือ $null ถ้าแทร็ก ขนาดภาพ และความยาวถูกต้อง
+function Get-OutputProblem($partial, $info, $kept, $target, $length) {
     $done = Read-Video $partial
-    if (-not $done) { throw 'อ่านไฟล์ที่ได้ไม่ออก' }
+    if (-not $done) { return "อ่านไฟล์ที่ได้ไม่ออก (ffprobe รหัส $LASTEXITCODE)" }
     $got = "วิดีโอ $($done.Pictures) เสียง $($done.AudioTracks.Count) ซับ $($done.SubtitleCodecs.Count)"
     $want = "วิดีโอ $($info.Pictures) เสียง $($kept.Count) ซับ $($info.SubtitleCodecs.Count)"
-    if ($got -ne $want) { throw "แทร็กไม่ครบ: $got จาก $want" }
-    if ($done.Width -ne $target.Width -or $done.Height -ne $target.Height) { throw "ขนาดภาพผิด: $($done.Width)x$($done.Height) ต้องเป็น $($target.Width)x$($target.Height)" }
+    if ($got -ne $want) { return "แทร็กไม่ครบ: $got จาก $want" }
+    if ($done.Width -ne $target.Width -or $done.Height -ne $target.Height) { return "ขนาดภาพผิด: $($done.Width)x$($done.Height) ต้องเป็น $($target.Width)x$($target.Height)" }
     $end = Get-PictureEnd $partial $done
-    if ($null -eq $end) { throw 'อ่านความยาวภาพของไฟล์ที่ได้ไม่ออก' }
+    if ($null -eq $end) { return "อ่านความยาวภาพของไฟล์ที่ได้ไม่ออก (ffprobe รหัส $LASTEXITCODE)" }
     $off = [math]::Abs($end - $length)
-    if ($off -gt 2) { throw ('ความยาวภาพต่างจากต้นฉบับ {0:n1} วินาที' -f $off) }
+    if ($off -gt 2) { return 'ความยาวภาพต่างจากต้นฉบับ {0:n1} วินาที' -f $off }
+}
+# เคยเจอ ffprobe อ่านไฟล์ที่ดีอยู่ไม่ออกชั่วคราว จึงตรวจซ้ำก่อนทิ้งไฟล์ที่อาจแปลงมานาน
+function Assert-Output($partial, $info, $kept, $target, $length) {
+    foreach ($wait in 0, 1, 3, 6) {
+        Start-Sleep -Seconds $wait
+        $problem = Get-OutputProblem $partial $info $kept $target $length
+        if (-not $problem) { return }
+    }
+    throw $problem
 }
 
 # แปลงหนึ่งไฟล์ คืนผลเป็น hashtable (message, out, ตัวเลขเทียบ); ทำไม่ได้ให้ throw ข้อความที่ผู้ใช้อ่านรู้เรื่อง
