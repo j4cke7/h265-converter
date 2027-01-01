@@ -9,13 +9,13 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [Windows.Forms.Application]::EnableVisualStyles()
 . (Join-Path $PSScriptRoot 'h265-common.ps1')
 . (Join-Path $PSScriptRoot 'theme.ps1')
+. (Join-Path $PSScriptRoot 'reader.ps1')
 . (Join-Path $PSScriptRoot 'compare.ps1')
 . (Join-Path $PSScriptRoot 'audio.ps1')
 $engine = Join-Path $PSScriptRoot 'to-h265.ps1'
 $common = @{ BySize = $false; GB = 14.0; Quality = 1 }  # ค่าที่ใช้กับทุกไฟล์ที่ไม่ได้ตั้งแยก
 # File = ไฟล์ที่ช่องตัวเลือกกำลังแสดง Others = ไฟล์ที่ปุ่มเลือกเสียงจะเปลี่ยน Lacking = ไฟล์ที่ไม่มีภาษาที่เลือกครบ Waiting = รอวาดหลังเลือกแถว
 $ui = @{ File = $null; Loading = $false; Others = 0; Lacking = 0; Waiting = $false }
-$reading = @{ Pool = $null; Jobs = New-Object Collections.ArrayList; Total = 0 }  # Jobs = ไฟล์ที่ยังอ่านไม่เสร็จ Total = ทั้งหมดของรอบนี้
 $qualities = @(
     [pscustomobject]@{ Value = 22; Name = 'สูง (ไฟล์ใหญ่)'; Note = 'สูง: ภาพใกล้ต้นฉบับที่สุด แต่ไฟล์ใหญ่ และอาจไม่เล็กลงเลย' }
     [pscustomobject]@{ Value = 26; Name = 'กลาง'; Note = 'กลาง: ภาพดี ไฟล์มักเล็กลง เหมาะเมื่อไม่แน่ใจจะเลือกอะไร' }
@@ -399,32 +399,21 @@ function Add-Files($paths) {
             Info = $null; Note = ''; Result = $null; Rates = $null; Audio = @(); Missing = $null; Layout = '' }
         [void]$list.Items.Add($row)
         Set-Row $row 'Wait' 'กำลังอ่าน'
-        Start-Read $row
+        Start-Read $row $readVideo @((Join-Path $PSScriptRoot 'h265-common.ps1'), $file.FullName)
     }
     $list.EndUpdate()
     Update-Numbers
     Update-Reading
 }
 
-# ---------- อ่านข้อมูลไฟล์อยู่เบื้องหลัง ----------
-function Start-Read($row) {
-    if (-not $reading.Pool) { $reading.Pool = [runspacefactory]::CreateRunspacePool(1, 4); $reading.Pool.Open() }
-    $shell = [powershell]::Create()
-    $shell.RunspacePool = $reading.Pool
-    [void]$shell.AddScript({
-            param($common, $path)
-            . $common
-            $info = Read-Video $path
-            @{ Info = $info; Rates = $(if ($info) { Measure-Tracks $path $info }) }
-        }).AddArgument((Join-Path $PSScriptRoot 'h265-common.ps1')).AddArgument($row.Tag.Path)
-    [void]$reading.Jobs.Add(@{ Row = $row; Shell = $shell; Wait = $shell.BeginInvoke() })
-    $reading.Total++
+$readVideo = {
+    param($common, $path)
+    if (-not (Get-Command Read-Video -ErrorAction Ignore)) { . $common }  # ที่เดิมถูกใช้ซ้ำ โหลดครั้งแรกครั้งเดียวพอ
+    $info = Read-Video $path
+    @{ Info = $info; Rates = $(if ($info) { Measure-Tracks $path $info }) }
 }
-function Complete-Read($read) {
-    $row = $read.Row; $f = $row.Tag
-    $got = try { $read.Shell.EndInvoke($read.Wait) | Select-Object -Last 1 } catch { $null }
-    $read.Shell.Dispose()
-    if (-not $row.ListView) { return }  # ถูกเอาออกไประหว่างอ่าน
+function Complete-Read($row, $got) {
+    $f = $row.Tag
     $info = $f.Info = $got.Info
     if ($info) {
         $f.Rates = $got.Rates; $f.Layout = Get-AudioLayout $info
@@ -439,13 +428,17 @@ function Complete-Read($read) {
 }
 # รับไฟล์ที่อ่านเสร็จแล้ว และบอกว่าเหลืออีกเท่าไหร่
 function Update-Reading {
-    $ready = @($reading.Jobs | Where-Object { $_.Wait.IsCompleted })
-    foreach ($read in $ready) { $reading.Jobs.Remove($read); Complete-Read $read }
-    $left = $reading.Jobs.Count
-    if ($left) { $status.Text = "กำลังอ่านไฟล์ $($reading.Total - $left)/$($reading.Total)" }
-    else { $reading.Total = 0; $bar.Value = 0; $status.Text = 'พร้อมใช้งาน' }
-    $readTimer.Enabled = $left -gt 0
-    if ($ready -or -not $ui.File) { Update-View } else { Update-Enabled }
+    $ready = @(Receive-Reads)
+    foreach ($read in $ready) { Complete-Read $read.Row $read.Got }
+    $readTimer.Enabled = $reading.Jobs.Count -gt 0
+    $status.Text = Get-ReadingText
+    if (-not $readTimer.Enabled) { $bar.Value = 0 }
+    # ไฟล์ที่แสดงยังเป็นไฟล์เดิม ไม่เติมช่องตั้งค่าใหม่ เลขที่กำลังพิมพ์ค้างอยู่จะได้ไม่หาย
+    if (-not $ui.File -or (Get-ShownRow).Tag -ne $ui.File) { Update-View }
+    else {
+        if ($ready) { Update-AudioAll; Update-Options }
+        Update-Enabled
+    }
 }
 $readTimer = New-Object Windows.Forms.Timer
 $readTimer.Interval = 60
