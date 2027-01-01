@@ -15,6 +15,7 @@ $engine = Join-Path $PSScriptRoot 'to-h265.ps1'
 $common = @{ BySize = $false; GB = 14.0; Quality = 1 }  # ค่าที่ใช้กับทุกไฟล์ที่ไม่ได้ตั้งแยก
 # File = ไฟล์ที่ช่องตัวเลือกกำลังแสดง Others = ไฟล์ที่ปุ่มเลือกเสียงจะเปลี่ยน Lacking = ไฟล์ที่ไม่มีภาษาที่เลือกครบ Waiting = รอวาดหลังเลือกแถว
 $ui = @{ File = $null; Loading = $false; Others = 0; Lacking = 0; Waiting = $false }
+$reading = @{ Pool = $null; Jobs = New-Object Collections.ArrayList; Total = 0 }  # Jobs = ไฟล์ที่ยังอ่านไม่เสร็จ Total = ทั้งหมดของรอบนี้
 $qualities = @(
     [pscustomobject]@{ Value = 22; Name = 'สูง (ไฟล์ใหญ่)'; Note = 'สูง: ภาพใกล้ต้นฉบับที่สุด แต่ไฟล์ใหญ่ และอาจไม่เล็กลงเลย' }
     [pscustomobject]@{ Value = 26; Name = 'กลาง'; Note = 'กลาง: ภาพดี ไฟล์มักเล็กลง เหมาะเมื่อไม่แน่ใจจะเลือกอะไร' }
@@ -52,7 +53,7 @@ $countLabel.TextAlign = 'TopRight'
 $list = Add-Control ListView '' 16 58 948 130 'Top,Bottom,Left,Right'
 $list.View = 'Details'; $list.FullRowSelect = $true; $list.HideSelection = $false; $list.ShowItemToolTips = $true
 foreach ($col in @('ไฟล์', 207), @('ขนาด', 72), @('ความยาว', 74), @('ชนิดเดิม', 70), @('สถานะ', 180), @('ที่', 36), @('แปลงเป็น', 124), @('เก็บเสียง', 160)) { [void]$list.Columns.Add($col[0], $col[1]) }
-$cell = @{ Status = 4; Number = 5; Plan = 6; Audio = 7 }
+$cell = @{ Length = 2; Codec = 3; Status = 4; Number = 5; Plan = 6; Audio = 7 }
 # เลขแถวเก็บเป็นช่องสุดท้ายแต่แสดงหน้าสุด ชื่อไฟล์จึงยังเป็นข้อความหลักของแถว
 $list.Columns[$cell.Number].DisplayIndex = 0; $list.Columns[$cell.Number].TextAlign = 'Right'
 $list.Columns[$cell.Plan].DisplayIndex = 5; $list.Columns[$cell.Audio].DisplayIndex = 6
@@ -186,7 +187,9 @@ function Update-AudioCell($row) {
 }
 function Update-Enabled {
     $free = -not $stopButton.Enabled
-    foreach ($c in $addButton, $removeButton, $bySize, $byQuality, $outButton, $sampleButton, $startButton, $resBox, $audioList) { $c.Enabled = $free }
+    foreach ($c in $addButton, $removeButton, $bySize, $byQuality, $outButton, $resBox, $audioList) { $c.Enabled = $free }
+    # เริ่มก่อนอ่านครบ ไฟล์ที่ยังอ่านไม่เสร็จจะถูกข้าม
+    foreach ($c in $sampleButton, $startButton) { $c.Enabled = $free -and -not $reading.Jobs.Count }
     $sizeBox.Enabled = $free -and $bySize.Checked
     $qualityBox.Enabled = $free -and $byQuality.Checked
     $ownBox.Enabled = $free -and $ui.File
@@ -378,36 +381,75 @@ function Update-Numbers {
     foreach ($row in $list.Items) { $row.SubItems[$cell.Number].Text = "$($row.Index + 1)" }
     $countLabel.Text = "รวม $($list.Items.Count) ไฟล์"
 }
+# ใส่ชื่อไฟล์ลงรายการทันที ข้อมูลในไฟล์อ่านอยู่เบื้องหลัง หน้าต่างจึงไม่ค้าง
 function Add-Files($paths) {
-    $form.Cursor = 'WaitCursor'
     $files = foreach ($p in $paths) {
         $item = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
         if ($item.PSIsContainer) { Get-FolderVideos $item.FullName } elseif ($item -and $videoTypes -contains $item.Extension) { $item }
     }
-    $n = 0
+    $known = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($row in $list.Items) { [void]$known.Add($row.Tag.Path) }
+    $list.BeginUpdate()
     foreach ($file in $files) {
-        $n++; $status.Text = "กำลังอ่านไฟล์ $n/$(@($files).Count): $($file.Name)"; $status.Refresh()
-        if ($list.Items | Where-Object { $_.Tag.Path -eq $file.FullName }) { continue }
-        $info = Read-Video $file.FullName
-        $note = if (-not $info) { 'อ่านไฟล์ไม่ได้' } elseif ($info.Warning) { $info.Warning } else { 'รอ' }
-        $time = if ($info) { Format-Time $info.Seconds } else { '-' }
-        $row = New-Object Windows.Forms.ListViewItem (, [string[]]($file.Name, ('{0:n1} GB' -f ($file.Length / 1e9)), $time, $(if ($info) { $info.Codec } else { '-' }), $note, '', '', ''))
+        if (-not $known.Add($file.FullName)) { continue }
+        $row = New-Object Windows.Forms.ListViewItem (, [string[]]($file.Name, ('{0:n1} GB' -f ($file.Length / 1e9)), '', '', '', '', '', ''))
         $row.ToolTipText = $file.FullName
-        $row.Tag = @{ State = $(if ($info) { 'Idle' } else { 'Fail' }); Image = $null; Out = $null; Own = $null  # Own = ขนาดหรือคุณภาพที่ตั้งแยกไว้
-            Path = $file.FullName; Name = $file.Name; Bytes = $file.Length; Info = $info; Note = $note; Result = $null
-            Rates = $(if ($info) { Measure-Tracks $file.FullName $info })
-            Audio = @($info.AudioTracks | ForEach-Object { $_.Number }); Missing = $null
-            Layout = Get-AudioLayout $info
-        }
+        # Info = $null จนกว่าจะอ่านเสร็จ และตลอดไปถ้าอ่านไม่ได้ Own = ขนาดหรือคุณภาพที่ตั้งแยกไว้
+        $row.Tag = @{ State = 'Idle'; Image = $null; Out = $null; Own = $null; Path = $file.FullName; Name = $file.Name; Bytes = $file.Length
+            Info = $null; Note = ''; Result = $null; Rates = $null; Audio = @(); Missing = $null; Layout = '' }
         [void]$list.Items.Add($row)
-        Update-AudioCell $row
+        Set-Row $row 'Wait' 'กำลังอ่าน'
+        Start-Read $row
     }
-    $form.Cursor = 'Default'
-    $bar.Value = 0; $status.Text = 'พร้อมใช้งาน'
+    $list.EndUpdate()
     Update-Numbers
-    Update-Plans
-    Update-View
+    Update-Reading
 }
+
+# ---------- อ่านข้อมูลไฟล์อยู่เบื้องหลัง ----------
+function Start-Read($row) {
+    if (-not $reading.Pool) { $reading.Pool = [runspacefactory]::CreateRunspacePool(1, 4); $reading.Pool.Open() }
+    $shell = [powershell]::Create()
+    $shell.RunspacePool = $reading.Pool
+    [void]$shell.AddScript({
+            param($common, $path)
+            . $common
+            $info = Read-Video $path
+            @{ Info = $info; Rates = $(if ($info) { Measure-Tracks $path $info }) }
+        }).AddArgument((Join-Path $PSScriptRoot 'h265-common.ps1')).AddArgument($row.Tag.Path)
+    [void]$reading.Jobs.Add(@{ Row = $row; Shell = $shell; Wait = $shell.BeginInvoke() })
+    $reading.Total++
+}
+function Complete-Read($read) {
+    $row = $read.Row; $f = $row.Tag
+    $got = try { $read.Shell.EndInvoke($read.Wait) | Select-Object -Last 1 } catch { $null }
+    $read.Shell.Dispose()
+    if (-not $row.ListView) { return }  # ถูกเอาออกไประหว่างอ่าน
+    $info = $f.Info = $got.Info
+    if ($info) {
+        $f.Rates = $got.Rates; $f.Layout = Get-AudioLayout $info
+        $f.Audio = @($info.AudioTracks | ForEach-Object { $_.Number })
+    }
+    $f.Note = if (-not $info) { 'อ่านไฟล์ไม่ได้' } elseif ($info.Warning) { $info.Warning } else { 'รอ' }
+    $row.SubItems[$cell.Length].Text = if ($info) { Format-Time $info.Seconds } else { '-' }
+    $row.SubItems[$cell.Codec].Text = if ($info) { $info.Codec } else { '-' }
+    $row.SubItems[$cell.Plan].Text = if ($info) { Get-PlanText $f } else { '-' }
+    Update-AudioCell $row
+    Set-Row $row $(if ($info) { 'Idle' } else { 'Fail' }) $f.Note
+}
+# รับไฟล์ที่อ่านเสร็จแล้ว และบอกว่าเหลืออีกเท่าไหร่
+function Update-Reading {
+    $ready = @($reading.Jobs | Where-Object { $_.Wait.IsCompleted })
+    foreach ($read in $ready) { $reading.Jobs.Remove($read); Complete-Read $read }
+    $left = $reading.Jobs.Count
+    if ($left) { $status.Text = "กำลังอ่านไฟล์ $($reading.Total - $left)/$($reading.Total)" }
+    else { $reading.Total = 0; $bar.Value = 0; $status.Text = 'พร้อมใช้งาน' }
+    $readTimer.Enabled = $left -gt 0
+    if ($ready -or -not $ui.File) { Update-View } else { Update-Enabled }
+}
+$readTimer = New-Object Windows.Forms.Timer
+$readTimer.Interval = 60
+$readTimer.Add_Tick({ Update-Reading })
 
 # ---------- ทำงาน ----------
 function Set-Busy($busy) {
@@ -425,7 +467,7 @@ function Set-Row($row, $state, $text) {
 function Update-RowColor($row) {
     $row.UseItemStyleForSubItems = $false
     $row.SubItems[$cell.Status].ForeColor = Get-StateColor $row.Tag.State
-    foreach ($n in 0, 1, 2, 3, $cell.Number) { $row.SubItems[$n].ForeColor = $list.ForeColor }
+    foreach ($n in 0, 1, $cell.Length, $cell.Codec, $cell.Number) { $row.SubItems[$n].ForeColor = $list.ForeColor }
     $row.SubItems[$cell.Plan].ForeColor = if ($row.Tag.Own) { Get-StateColor 'Run' } else { $list.ForeColor }
     $row.SubItems[$cell.Audio].ForeColor = if ($row.Tag.Missing) { Get-StateColor 'Fail' } elseif ($row.Tag.Info -and $row.Tag.Audio.Count -lt $row.Tag.Info.AudioTracks.Count) { Get-StateColor 'Run' } else { $list.ForeColor }
 }
@@ -588,7 +630,7 @@ $form.Add_KeyDown({
         foreach ($row in $list.Items) { $row.Selected = $true }
     } else { $action.PerformClick() }
 })
-$form.Add_DragEnter({ if ($startButton.Enabled -and $_.Data.GetDataPresent('FileDrop')) { $_.Effect = 'Copy' } })
+$form.Add_DragEnter({ if ($addButton.Enabled -and $_.Data.GetDataPresent('FileDrop')) { $_.Effect = 'Copy' } })
 $form.Add_DragDrop({ Add-Files $_.Data.GetData('FileDrop') })
 $addButton.Add_Click({
     $d = New-Object Windows.Forms.OpenFileDialog
