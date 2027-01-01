@@ -27,25 +27,65 @@ if (-not $ffmpeg -or -not $ffprobe) { throw "ไม่พบ ffmpeg/ffprobe ท�
 
 $ErrorActionPreference = 'Stop'
 $sampleSeconds = 60
+$spotCount = 12; $spotSeconds = 10  # วัดกับหนัง 69 นาที: 12 จุดได้ค่าเฉลี่ยห่างจากทั้งเรื่องไม่เกิน 1 คะแนน จุดเดียวห่างได้ถึง 5
 $encoderMargin = 0.97  # ตัวเข้ารหัสใช้เกินเป้า 3.4% เมื่อแปลงหนังเต็มเรื่อง
 
 function Write-Status($name, $data) {
     if ($StatusDir) { $data | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StatusDir $name) -Encoding UTF8 }
 }
 
-# คะแนนความเหมือนต้นฉบับ (VMAF เต็ม 100) จาก 15 วินาทีแรกของตัวอย่าง; HDR ไม่วัดเพราะ VMAF ไม่ได้ออกแบบมาให้
-function Measure-Quality($new, $old, $seek, $info) {
-    if ($info.Hdr) { return $null }
+# คะแนนความเหมือนต้นฉบับ (VMAF เต็ม 100) ของคลิปที่แปลงจากวินาทีที่ $at
+# คืน Score กับ Frame (เฟรมที่คะแนนอยู่กลางๆ ของคลิป) หรือ $null ถ้าวัดไม่ได้
+function Measure-Clip($clip, $file, $at, $info) {
     $model = if ($info.Width -ge 2560) { 'vmaf_4k_v0.6.1' } else { 'vmaf_v0.6.1' }
     # ภาพที่ย่อไว้ถูกขยายกลับเท่าต้นฉบับก่อนเทียบ
     # นับเวลาหน่วยเดียวกันทั้งสองฝั่ง ไม่งั้น mkv กับ mp4 จับคู่ผิดเฟรม
-    $graph = "[0:V:0]settb=1/24,setpts=N,scale=$($info.Width):$($info.Height):flags=bicubic,format=yuv420p10le[a];[1:V:0]settb=1/24,setpts=N,format=yuv420p10le[b];[a][b]libvmaf=model=version=${model}:n_threads=8:n_subsample=5"
-    # ffmpeg พิมพ์คะแนนออกทาง stderr ซึ่ง PowerShell นับเป็น error
-    $ErrorActionPreference = 'Continue'
-    $lines = & $ffmpeg -hide_banner -nostats -t 15 -i $new @seek -t 15 -i $old -lavfi $graph -an -sn -f null - 2>&1 | ForEach-Object { "$_" }
-    $hit = $lines | Select-String 'VMAF score: ([\d.]+)' | Select-Object -Last 1
-    if ($hit) { return [math]::Round([double]$hit.Matches[0].Groups[1].Value, 1) }
-    $null
+    $graph = "[0:V:0]settb=1/24,setpts=N,scale=$($info.Width):$($info.Height):flags=bicubic,format=yuv420p10le[a];[1:V:0]settb=1/24,setpts=N,format=yuv420p10le[b];[a][b]libvmaf=model=version=${model}:n_threads=8:n_subsample=5:log_fmt=json:log_path=vmaf.json"
+    $folder = Split-Path $clip
+    Remove-Item -LiteralPath "$folder\vmaf.json" -ErrorAction SilentlyContinue
+    Push-Location -LiteralPath $folder  # ใส่ที่อยู่เต็มของ log ในคำสั่งกรองภาพไม่ได้ เพราะ : มีความหมายอื่น
+    try { & $ffmpeg -v quiet -i $clip -ss $at -t $spotSeconds -i $file.FullName -lavfi $graph -an -sn -f null - }
+    finally { Pop-Location }
+    if (-not (Test-Path -LiteralPath "$folder\vmaf.json")) { return $null }
+    $frames = @((Get-Content -LiteralPath "$folder\vmaf.json" -Raw | ConvertFrom-Json).frames | Sort-Object { $_.metrics.vmaf })
+    if (-not $frames) { return $null }
+    @{ Score = ($frames | ForEach-Object { $_.metrics.vmaf } | Measure-Object -Average).Average; Frame = $frames[[int][math]::Floor($frames.Count / 2)].frameNum }
+}
+
+# แปลงคลิปสั้นๆ ทั่วเรื่องด้วยค่าเดียวกันแล้ววัด คืนค่าเฉลี่ย ช่วงที่แย่สุด และภาพเทียบของช่วงนั้น
+# HDR ไม่วัดเพราะ VMAF ไม่ได้ออกแบบมาให้
+function Measure-Quality($file, $info, $target, $rate) {
+    if ($info.Hdr) { return $null }
+    $folder = Join-Path $(if ($StatusDir) { $StatusDir } else { $env:TEMP }) ('h265-spots-' + [guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory $folder)
+    try {
+        # 8% ท้ายเรื่องมักเป็นเครดิต ซึ่งได้คะแนนเกือบเต็มและทำให้ค่าเฉลี่ยสูงเกินจริง
+        $count = [int][math]::Max(1, [math]::Min($spotCount, [math]::Floor($info.Seconds * 0.92 / $spotSeconds)))
+        $spots = @(for ($i = 0; $i -lt $count; $i++) {
+                Write-Status 'check.json' @{ spot = $i + 1; count = $count }
+                $at = [int][math]::Floor([math]::Max(0, $info.Seconds * 0.92 * ($i + 0.5) / $count - $spotSeconds / 2))
+                $clip = "$folder\$i.mkv"
+                $picture = Get-PictureOptions $info $target $rate
+                & $ffmpeg -v error -y @($picture.Decode) -ss $at -t $spotSeconds -i $file.FullName -map 0:V:0 @($picture.Encode) -fps_mode passthrough $clip
+                $got = if ($LASTEXITCODE -eq 0) { Measure-Clip $clip $file $at $info }
+                if ($got) { [pscustomobject]@{ At = $at; Clip = $clip; Score = $got.Score; Frame = $got.Frame } }
+            })
+        # ขาดไปจุดหนึ่งอาจเป็นจุดที่แย่สุด จึงไม่รายงานผลครึ่งๆ
+        if ($spots.Count -lt $count) { return $null }
+        $worst = $spots | Sort-Object Score | Select-Object -First 1
+        $image = $false
+        if ($StatusDir) {
+            $pick = "select=eq(n\,$($worst.Frame)),setpts=0,scale=$($info.Width):$($info.Height):flags=bicubic"
+            & $ffmpeg -v error -y -ss $worst.At -t $spotSeconds -i $file.FullName -i $worst.Clip -filter_complex "[0:V:0]$pick[a];[1:V:0]$pick[b];[a][b]hstack" -frames:v 1 (Join-Path $StatusDir 'compare.png')
+            $image = $LASTEXITCODE -eq 0
+        }
+        @{
+            Score = [math]::Round(($spots | Measure-Object Score -Average).Average, 1); Spots = $count
+            Worst = [math]::Round($worst.Score, 1); WorstAt = $worst.At + $worst.Frame / $info.Fps
+            Image = $image  # compare.png ใน StatusDir ซ้ายต้นฉบับ ขวาไฟล์ใหม่
+        }
+    }
+    finally { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # ตัวเลือกเข้ารหัส; $rate = บิตต่อวินาทีของภาพ หรือ 0 เมื่อใช้ -Quality
@@ -87,16 +127,23 @@ function Assert-FreeSpace($folder, $need) {
     if ($free -lt $need * 1.05) { throw ('พื้นที่ว่างไม่พอ: ต้องการราว {0:n1} GB เหลือ {1:n1} GB' -f ($need / 1e9), ($free / 1e9)) }
 }
 
-function Get-FfmpegArguments($file, $info, $kept, $target, $cut, $rate, $partial) {
+# ตัวเลือกของ ffmpeg สำหรับภาพ: Decode ใส่ก่อน -i และ Encode ใส่หลัง
+function Get-PictureOptions($info, $target, $rate) {
     # ภาพ 4:2:0 10-bit ค้างอยู่ในการ์ดจอได้ตลอดทาง; แบบอื่นต้องแปลงเป็น 10-bit ในแรมก่อน
     # ภาพที่ต้องหมุนก็ใช้ทางนี้ไม่ได้ เพราะ ffmpeg ไม่หมุนภาพที่ค้างอยู่ในการ์ดจอ
     $onCard = -not $Cpu -and -not $info.Turned -and $info.CodecName -in 'hevc', 'av1' -and $info.PixelFormat -eq 'yuv420p10le'
-    $decode = @(); $format = @(); $filter = @(); $default = @(); $trim = @()
+    $decode = @(); $format = @(); $filter = @()
     if (-not $Cpu) { $decode = '-hwaccel', 'cuda' }
     if ($onCard) { $decode += '-hwaccel_output_format', 'cuda' } elseif (-not $Cpu) { $format = '-pix_fmt', 'p010le' }
     if ($target.Scaled) {
         $filter = '-vf', $(if ($onCard) { "scale_cuda=$($target.Width):$($target.Height):interp_algo=lanczos" } else { "scale=$($target.Width):$($target.Height):flags=lanczos" })
     }
+    @{ Decode = $decode; Encode = $filter + (Get-EncodeOptions $rate) + $format }
+}
+
+function Get-FfmpegArguments($file, $info, $kept, $target, $cut, $rate, $partial) {
+    $default = @(); $trim = @()
+    $picture = Get-PictureOptions $info $target $rate
     # เสียงกับซับที่คัดลอกจะเริ่มจากคีย์เฟรมก่อนหน้า ซึ่งห่างได้เกิน 10 วินาที ต้องสั่งให้ตัดส่วนก่อนจุดเริ่มทิ้ง
     # ซับที่แปลงเป็น srt ไม่ฟัง -copypriorss จึงต้องกรองเอง
     if ($cut) { $trim = '-copypriorss', '0', '-bsf:s', 'noise=drop=lt(pts\,0)' }
@@ -105,8 +152,8 @@ function Get-FfmpegArguments($file, $info, $kept, $target, $cut, $rate, $partial
     # ซับแบบ mp4 ใส่ใน mkv ตรงๆ ไม่ได้ ต้องแปลงเป็น srt
     $subs = @(for ($i = 0; $i -lt $info.SubtitleCodecs.Count; $i++) { if ($info.SubtitleCodecs[$i] -eq 'mov_text') { "-c:s:$i"; 'srt' } })
     $report = if ($StatusDir) { '-nostats', '-progress', (Join-Path $StatusDir 'progress.txt') } else { , '-stats' }
-    @('-hide_banner', '-v', 'error', '-y') + $report + $decode + $cut + @('-i', $file.FullName, '-map', '0:V') + $maps +
-        @('-map', '0:s?', '-map', '0:t?', '-c', 'copy') + $filter + (Get-EncodeOptions $rate) + $format + $subs + $default + $trim +
+    @('-hide_banner', '-v', 'error', '-y') + $report + $picture.Decode + $cut + @('-i', $file.FullName, '-map', '0:V') + $maps +
+        @('-map', '0:s?', '-map', '0:t?', '-c', 'copy') + $picture.Encode + $subs + $default + $trim +
         @('-fps_mode', 'passthrough', $partial)
 }
 
@@ -142,12 +189,12 @@ function Convert-File($file) {
     # ตัวอย่างที่เคยทำด้วยค่าเดียวกันใช้ซ้ำได้ แค่วัดผลใหม่
     $ready = Test-Path -LiteralPath $out
     if ($ready -and -not $Sample) { return @{ skipped = $true; out = $out; message = "มีไฟล์ปลายทางแล้ว ข้าม: $out" } }
+    $rate = 0
+    if ($SizeGB) {
+        $rate = [int64]($encoderMargin * (Get-PictureRate $info (Measure-Tracks $file.FullName $info) @($kept | ForEach-Object { $_.Number }) $SizeGB))
+        if ($rate -lt 500000) { throw "$SizeGB GB เล็กเกินไปสำหรับวิดีโอนี้" }
+    }
     if (-not $ready) {
-        $rate = 0
-        if ($SizeGB) {
-            $rate = [int64]($encoderMargin * (Get-PictureRate $info (Measure-Tracks $file.FullName $info) @($kept | ForEach-Object { $_.Number }) $SizeGB))
-            if ($rate -lt 500000) { throw "$SizeGB GB เล็กเกินไปสำหรับวิดีโอนี้" }
-        }
         Assert-FreeSpace (Split-Path $out) ($(if ($SizeGB) { $SizeGB * 1e9 } else { $file.Length }) * $length / $info.Seconds)
         $ffargs = Get-FfmpegArguments $file $info $kept $target ($seek + $limit) $rate $partial
         Write-Status 'job.json' @{ frames = $length * $info.Fps; partial = $partial }
@@ -163,11 +210,16 @@ function Convert-File($file) {
     }
 
     $size = (Get-Item -LiteralPath $out).Length
-    $result = @{ out = $out; old = $file.Length; new = $size; score = $null; sample = [bool]$Sample; width = $target.Width; height = $target.Height; audio = $kept.Count }
+    $result = @{ out = $out; old = $file.Length; new = $size; score = $null; worst = $null; worstAt = $null; spots = 0; image = $false; sample = [bool]$Sample; width = $target.Width; height = $target.Height; audio = $kept.Count }
     if ($Sample) {
         $result.new = $size / $length * $info.Seconds
-        $result.score = Measure-Quality $out $file.FullName $seek $info
-        $result.message = 'ทั้งเรื่องน่าจะราว {0:n1} GB จากเดิม {1:n1} GB{2}' -f ($result.new / 1e9), ($file.Length / 1e9), $(if ($null -ne $result.score) { " คะแนนภาพ $($result.score)" })
+        $quality = Measure-Quality $file $info $target $rate
+        $scores = ''
+        if ($quality) {
+            $result.score = $quality.Score; $result.worst = $quality.Worst; $result.worstAt = $quality.WorstAt; $result.spots = $quality.Spots; $result.image = $quality.Image
+            $scores = " คะแนนภาพเฉลี่ย $($quality.Score) แย่สุด $($quality.Worst) ที่ $(Format-Time $quality.WorstAt)"
+        }
+        $result.message = 'ทั้งเรื่องน่าจะราว {0:n1} GB จากเดิม {1:n1} GB{2}' -f ($result.new / 1e9), ($file.Length / 1e9), $scores
     }
     else {
         $result.message = '{0:n2} GB -> {1:n2} GB ({2:p0} ของเดิม)' -f ($file.Length / 1e9), ($size / 1e9), ($size / $file.Length)

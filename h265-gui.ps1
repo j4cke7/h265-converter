@@ -9,7 +9,9 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [Windows.Forms.Application]::EnableVisualStyles()
 . (Join-Path $PSScriptRoot 'h265-common.ps1')
 . (Join-Path $PSScriptRoot 'theme.ps1')
+. (Join-Path $PSScriptRoot 'compare.ps1')
 $engine = Join-Path $PSScriptRoot 'to-h265.ps1'
+$common = @{ BySize = $false; GB = 14.0; Quality = 1 }  # ค่าที่ใช้กับทุกไฟล์ที่ไม่ได้ตั้งแยก
 $ui = @{ File = $null; Loading = $false }  # ข้อมูลไฟล์ที่ช่องตัวเลือกกำลังแสดง
 $qualities = @(
     [pscustomobject]@{ Value = 22; Name = 'สูง (ไฟล์ใหญ่)'; Note = 'สูง: ภาพใกล้ต้นฉบับที่สุด แต่ไฟล์ใหญ่ และอาจไม่เล็กลงเลย' }
@@ -20,7 +22,12 @@ $languages = @{}
 foreach ($l in @('tha th', 'ไทย', 'Thai'), @('eng en', 'อังกฤษ', 'English'), @('jpn ja', 'ญี่ปุ่น', 'Japanese'), @('kor ko', 'เกาหลี', 'Korean'), @('chi zho zh', 'จีน', 'Chinese'), @('und', 'ไม่ระบุภาษา', 'Undetermined')) {
     foreach ($code in $l[0].Split(' ')) { $languages[$code] = $l[1], $l[2] }
 }
-$job = @{ Queue = New-Object System.Collections.Queue; Row = $null; Process = $null; Dir = $null; Clock = $null; Sample = $false; Last = $null; Stop = $false }
+$job = @{ Queue = New-Object System.Collections.Queue; Row = $null; Process = $null; Dir = $null; Clock = $null; Sample = $false; Last = $null; Stop = $false
+    Rows = @(); Total = $null }  # Rows = ทุกไฟล์ของรอบนี้ Total = นาฬิกาของทั้งรอบ
+$stateColors = @{
+    Light = @{ Idle = 'ControlText'; Wait = 'DimGray'; Run = '#0A5FB4'; Done = '#1A7F37'; Fail = '#C42B1C' }
+    Dark  = @{ Idle = '#F0F0F0'; Wait = '#AAAAAA'; Run = '#6CB8FF'; Done = '#5FD07A'; Fail = '#FF8A80' }
+}
 
 function Show-Error($text) { [void][Windows.Forms.MessageBox]::Show($form, $text, 'H.265 Converter', 'OK', 'Warning') }
 function Confirm-User($text) { [Windows.Forms.MessageBox]::Show($form, $text, 'H.265 Converter', 'YesNo', 'Question') -eq 'Yes' }
@@ -32,8 +39,8 @@ $form.AutoScaleDimensions = New-Object Drawing.SizeF 96, 96
 $form.AutoScaleMode = 'Dpi'
 $form.Text = 'H.265 Converter'
 $form.Font = New-Object Drawing.Font 'Segoe UI', 10
-$form.ClientSize = New-Object Drawing.Size 860, 800
-$form.MinimumSize = New-Object Drawing.Size 876, 800
+$form.ClientSize = New-Object Drawing.Size 860, 820
+$form.MinimumSize = New-Object Drawing.Size 876, 820
 $form.StartPosition = 'CenterScreen'
 $form.AllowDrop = $true
 
@@ -50,37 +57,41 @@ $countLabel.TextAlign = 'TopRight'
 
 $list = Add-Control ListView '' 16 58 828 130 'Top,Bottom,Left,Right'
 $list.View = 'Details'; $list.FullRowSelect = $true; $list.HideSelection = $false; $list.ShowItemToolTips = $true
-foreach ($col in @('ไฟล์', 278), @('ขนาด', 80), @('ความยาว', 80), @('ชนิดเดิม', 90), @('สถานะ', 235), @('ที่', 40)) { [void]$list.Columns.Add($col[0], $col[1]) }
+foreach ($col in @('ไฟล์', 222), @('ขนาด', 72), @('ความยาว', 74), @('ชนิดเดิม', 70), @('สถานะ', 205), @('ที่', 36), @('แปลงเป็น', 124)) { [void]$list.Columns.Add($col[0], $col[1]) }
 # เลขแถวเก็บเป็นช่องสุดท้ายแต่แสดงหน้าสุด ชื่อไฟล์จึงยังเป็นข้อความหลักของแถว
 $list.Columns[5].DisplayIndex = 0; $list.Columns[5].TextAlign = 'Right'
+$list.Columns[6].DisplayIndex = 5
 
 $bySize = Add-Control RadioButton 'กำหนดขนาดต่อไฟล์' 16 196 170 28 'Bottom,Left'
 $sizeBox = Add-Control NumericUpDown '' 190 196 80 28 'Bottom,Left'
-$sizeBox.DecimalPlaces = 1; $sizeBox.Minimum = 0.1; $sizeBox.Maximum = 500; $sizeBox.Value = 14
+$sizeBox.DecimalPlaces = 1; $sizeBox.Minimum = 0.1; $sizeBox.Maximum = 500; $sizeBox.Value = $common.GB
 [void](Add-Control Label 'GB' 276 199 40 24 'Bottom,Left')
 $byQuality = Add-Control RadioButton 'กำหนดคุณภาพ' 340 196 140 28 'Bottom,Left'
 $qualityBox = Add-Control ComboBox '' 484 195 250 28 'Bottom,Left'
 $qualityBox.DropDownStyle = 'DropDownList'
 [void]$qualityBox.Items.AddRange(@($qualities.Name))
-$qualityBox.SelectedIndex = 1
-$noteLabel = Add-Control Label '' 16 228 828 82 'Bottom,Left,Right'
+$qualityBox.SelectedIndex = $common.Quality
+$ownBox = Add-Control CheckBox '' 16 226 828 26 'Bottom,Left,Right'
+$ownBox.UseMnemonic = $false; $ownBox.AutoEllipsis = $true
+$noteLabel = Add-Control Label '' 16 256 828 82 'Bottom,Left,Right'
 $noteLabel.Padding = New-Object Windows.Forms.Padding 8, 6, 8, 4
 $byQuality.Checked = $true; $sizeBox.Enabled = $false
-$bySize.Add_CheckedChanged({ $sizeBox.Enabled = $bySize.Checked; $qualityBox.Enabled = -not $bySize.Checked; Reset-Results })
-$sizeBox.Add_ValueChanged({ Reset-Results })
-$qualityBox.Add_SelectedIndexChanged({ Reset-Results })
+$bySize.Add_CheckedChanged({ Save-Plan })
+$sizeBox.Add_ValueChanged({ Save-Plan })
+$qualityBox.Add_SelectedIndexChanged({ Save-Plan })
+$ownBox.Add_CheckedChanged({ Save-Plan $true })
 
-[void](Add-Control Label 'ความละเอียด' 16 319 100 24 'Bottom,Left')
-$resBox = Add-Control ComboBox '' 120 316 190 28 'Bottom,Left'
+[void](Add-Control Label 'ความละเอียด' 16 347 100 24 'Bottom,Left')
+$resBox = Add-Control ComboBox '' 120 344 190 28 'Bottom,Left'
 $resBox.DropDownStyle = 'DropDownList'
 [void]$resBox.Items.AddRange(@($resolutions.Name))
 $resBox.SelectedIndex = 0
-$resLabel = Add-Control Label '' 320 312 524 40 'Bottom,Left,Right'
+$resLabel = Add-Control Label '' 320 340 524 40 'Bottom,Left,Right'
 
-[void](Add-Control Label 'แทร็กเสียง' 16 359 100 24 'Bottom,Left')
-$audioList = Add-Control CheckedListBox '' 120 357 380 112 'Bottom,Left'
+[void](Add-Control Label 'แทร็กเสียง' 16 387 100 24 'Bottom,Left')
+$audioList = Add-Control CheckedListBox '' 120 385 380 84 'Bottom,Left'
 $audioList.CheckOnClick = $true; $audioList.IntegralHeight = $false; $audioList.HorizontalScrollbar = $true
-$audioHint = Add-Control Label '' 508 357 336 112 'Bottom,Left,Right'
+$audioHint = Add-Control Label '' 508 385 336 84 'Bottom,Left,Right'
 
 [void](Add-Control Label 'เก็บไฟล์ใหม่ที่' 16 483 100 24 'Bottom,Left')
 $outBox = Add-Control TextBox '' 120 480 580 28 'Bottom,Left,Right'
@@ -88,37 +99,91 @@ $outBox.ReadOnly = $true; $outBox.Text = 'ข้างไฟล์ต้นฉ�
 $outButton = Add-Control Button 'เปลี่ยน...' 708 478 136 32 'Bottom,Right'
 
 $keep = Add-Control Label 'ไฟล์เดิมไม่ถูกลบหรือแก้ไข ไฟล์ใหม่ชื่อลงท้าย .h265.mkv เก็บเสียงแทร็กที่ติ๊กไว้และซับทั้งหมด ดูไฟล์ใหม่ให้พอใจก่อน แล้วค่อยลบไฟล์เดิมเอง' 16 516 828 22 'Bottom,Left,Right'
-$table = Add-Control ListView '' 16 540 828 144 'Bottom,Left,Right'
+$table = Add-Control ListView '' 16 540 828 164 'Bottom,Left,Right'
 $table.View = 'Details'; $table.FullRowSelect = $true; $table.HeaderStyle = 'Nonclickable'
 foreach ($col in @('เทียบผล', 240), @('ต้นฉบับ', 150), @('ไฟล์ใหม่', 190), @('ต่างกัน', 235)) { [void]$table.Columns.Add($col[0], $col[1]) }
-$bar = Add-Control ProgressBar '' 16 694 828 16 'Bottom,Left,Right'
+$bar = Add-Control ProgressBar '' 16 714 828 16 'Bottom,Left,Right'
 $bar.Maximum = 1000
-$status = Add-Control Label 'พร้อมใช้งาน' 16 716 828 22 'Bottom,Left,Right'
+$status = Add-Control Label 'พร้อมใช้งาน' 16 736 828 22 'Bottom,Left,Right'
 $status.AutoEllipsis = $true
 
-$sampleButton = Add-Control Button 'ลองตัวอย่าง 60 วินาที' 16 748 190 40 'Bottom,Left'
-$openButton = Add-Control Button 'เปิดดูผลลัพธ์' 214 748 140 40 'Bottom,Left'
+$sampleButton = Add-Control Button 'ลองตัวอย่าง 60 วินาที' 16 768 190 40 'Bottom,Left'
+$openButton = Add-Control Button 'เปิดดูผลลัพธ์' 214 768 140 40 'Bottom,Left'
 $openButton.Enabled = $false
-$stopButton = Add-Control Button 'หยุด' 578 748 110 40 'Bottom,Right'
+$imageButton = Add-Control Button 'ดูภาพเทียบ' 362 768 140 40 'Bottom,Left'
+$stopButton = Add-Control Button 'หยุด' 578 768 110 40 'Bottom,Right'
 $stopButton.Enabled = $false
-$startButton = Add-Control Button 'เริ่มแปลง' 696 748 148 40 'Bottom,Right'
+$startButton = Add-Control Button 'เริ่มแปลง' 696 768 148 40 'Bottom,Right'
 $startButton.Font = New-Object Drawing.Font 'Segoe UI', 10, ([Drawing.FontStyle]::Bold)
 
 $tips = New-Object Windows.Forms.ToolTip
 $tips.AutoPopDelay = 20000
-$tips.SetToolTip($sampleButton, 'แปลงแค่ 1 นาทีจากกลางเรื่องของไฟล์ที่เลือก เพื่อดูว่าภาพโอเคไหมและไฟล์จะใหญ่แค่ไหน ก่อนแปลงทั้งเรื่อง')
+$tips.SetToolTip($sampleButton, 'แปลงแค่ 1 นาทีจากกลางเรื่องของไฟล์ที่เลือกให้ลองดู แล้ววัดคะแนนภาพจากหลายจุดทั่วเรื่อง ก่อนแปลงทั้งเรื่อง (F5) เลือกหลายไฟล์ได้')
+$tips.SetToolTip($addButton, 'เพิ่มไฟล์วิดีโอ (Ctrl+O)')
+$tips.SetToolTip($ownBox, 'ติ๊กแล้วค่าด้านบนใช้กับไฟล์ที่เลือกเท่านั้น เอาติ๊กออกเพื่อกลับไปใช้ค่ารวม เลือกหลายไฟล์พร้อมกันได้ด้วย Ctrl หรือ Shift')
+$tips.SetToolTip($imageButton, 'ภาพจากช่วงที่คะแนนแย่สุดที่วัดเจอ ซ้ายคือต้นฉบับ ขวาคือไฟล์ใหม่ ขยายดูใกล้ๆ และสลับไฟล์ได้ (F6)')
 $tips.SetToolTip($openButton, 'เปิดโฟลเดอร์ของไฟล์ล่าสุดที่แปลงเสร็จ')
-$tips.SetToolTip($startButton, 'แปลงทุกไฟล์ในรายการ ทีละไฟล์')
-$tips.SetToolTip($stopButton, 'หยุดและลบไฟล์ใหม่ที่ยังทำไม่เสร็จ ไฟล์เดิมไม่ถูกแตะ')
-$tips.SetToolTip($removeButton, 'เอาไฟล์ที่เลือกออกจากรายการ (ไม่ได้ลบไฟล์จริง)')
+$tips.SetToolTip($startButton, 'แปลงทุกไฟล์ในรายการ ทีละไฟล์ (Ctrl+Enter)')
+$tips.SetToolTip($stopButton, 'หยุดและลบไฟล์ใหม่ที่ยังทำไม่เสร็จ ไฟล์เดิมไม่ถูกแตะ (Esc)')
+$tips.SetToolTip($removeButton, 'เอาไฟล์ที่เลือกออกจากรายการ (ไม่ได้ลบไฟล์จริง) (Delete) เลือกทั้งหมดด้วย Ctrl+A')
 
 # ---------- ความละเอียดและแทร็กเสียง ----------
 # แถวที่เลือกอยู่ ไม่งั้นแถวที่กำลังแปลงหรือเพิ่งแปลง ไม่งั้นไฟล์แรกที่ใช้ได้
 function Get-ShownRow {
     if ($list.SelectedItems.Count) { $list.SelectedItems[0] }
     elseif ($job.Row -and $job.Row.ListView) { $job.Row }
-    else { $list.Items | Where-Object { $_.Tag.Info } | Select-Object -First 1 }
+    else { $list.Items | Where-Object { $_.Tag.Info } | Sort-Object { [bool]$_.Tag.Own }, Index | Select-Object -First 1 }
 }
+
+# ---------- ขนาดหรือคุณภาพ: ค่ารวม และค่าแยกของบางไฟล์ ----------
+function Get-Plan($f) { if ($f -and $f.Own) { $f.Own } else { $common } }
+# แถวที่ช่องตั้งค่ากำลังพูดถึง
+function Get-PlanRows { if ($list.SelectedItems.Count) { @($list.SelectedItems) } else { @(Get-ShownRow | Where-Object { $_ }) } }
+function Get-PlanText($f) {
+    $plan = Get-Plan $f
+    $text = if ($plan.BySize) { '{0:n1} GB' -f $plan.GB } else { ($qualities[$plan.Quality].Name -split ' \(')[0] }
+    if ($f.Own) { "$text (แยก)" } else { $text }
+}
+# แสดงค่าของไฟล์ที่เลือกในช่องตั้งค่า โดยไม่ให้นับเป็นการเปลี่ยนของผู้ใช้
+function Show-Plan {
+    $ui.Loading = $true
+    $plan = Get-Plan $ui.File
+    $bySize.Checked = $plan.BySize; $byQuality.Checked = -not $plan.BySize
+    $sizeBox.Value = $plan.GB; $qualityBox.SelectedIndex = $plan.Quality
+    $ownBox.Checked = [bool]($ui.File -and $ui.File.Own)
+    $rows = @(Get-PlanRows)
+    $ownBox.Text = if ($rows.Count -gt 1) { "ตั้งค่านี้แยกเฉพาะ $($rows.Count) ไฟล์ที่เลือก (ไฟล์อื่นใช้ค่ารวม)" }
+    elseif ($ui.File) { "ตั้งค่านี้แยกเฉพาะไฟล์ที่ $($rows[0].Index + 1): $($ui.File.Name)" }
+    else { 'ตั้งค่านี้แยกเฉพาะไฟล์ที่เลือก (เพิ่มไฟล์ก่อน)' }
+    $ui.Loading = $false
+    Update-Enabled
+}
+# ค่าเปลี่ยน: เก็บเป็นค่าแยกถ้าติ๊กไว้ ไม่งั้นเป็นค่ารวม $scope = เพิ่งติ๊กหรือเอาติ๊กออก
+function Save-Plan($scope) {
+    if ($ui.Loading) { return }
+    $plan = @{ BySize = $bySize.Checked; GB = [double]$sizeBox.Value; Quality = $qualityBox.SelectedIndex }
+    if ($scope -or $ownBox.Checked) {
+        $rows = @(Get-PlanRows)
+        foreach ($row in $rows) { $row.Tag.Own = if ($ownBox.Checked) { $plan.Clone() } }
+    }
+    else {
+        foreach ($key in $plan.Keys) { $common[$key] = $plan[$key] }
+        $rows = @($list.Items | Where-Object { -not $_.Tag.Own })
+    }
+    foreach ($row in $rows) { $row.Tag.Result = $null }
+    Update-Plans
+    Show-Plan
+    Update-Options
+}
+function Update-Plans { foreach ($row in $list.Items) { $row.SubItems[6].Text = if ($row.Tag.Info) { Get-PlanText $row.Tag } else { '-' }; Update-RowColor $row } }
+function Update-Enabled {
+    $free = -not $stopButton.Enabled
+    foreach ($c in $addButton, $removeButton, $bySize, $byQuality, $outButton, $sampleButton, $startButton, $resBox, $audioList) { $c.Enabled = $free }
+    $sizeBox.Enabled = $free -and $bySize.Checked
+    $qualityBox.Enabled = $free -and $byQuality.Checked
+    $ownBox.Enabled = $free -and $ui.File
+}
+
 function Get-ChosenLines { $resolutions[$resBox.SelectedIndex].Lines }
 function Get-LanguageName($code) {
     if (-not $code) { $code = 'und' }
@@ -213,6 +278,7 @@ function Update-View {
     $row = Get-ShownRow
     $ui.File = if ($row -and $row.Tag.Info) { $row.Tag }
     Update-AudioList
+    Show-Plan
     Update-Options
 }
 # ผลเดิมมาจากค่าเก่า ถ้าปล่อยไว้ตารางจะเทียบผิดคู่
@@ -222,9 +288,17 @@ function Reset-Results {
 }
 
 # ---------- ตารางเทียบผล ----------
+function Get-ScoreText($score) {
+    if ($score -ge 95) { 'แทบดูไม่ออก' } elseif ($score -ge 90) { 'ต่างเล็กน้อย' } elseif ($score -ge 80) { 'เริ่มเห็นความต่าง' } else { 'เสียชัดเจน ควรเพิ่มขนาด' }
+}
+# ไฟล์ที่ลองตัวอย่างแล้วและมีภาพเทียบ
+function Get-Compared { $list.Items | Where-Object { $_.Tag.Result -and $_.Tag.Result.image } | ForEach-Object { $_.Tag } }
 function Update-Table {
     $table.Items.Clear()
     $f = $ui.File
+    $ready = @(Get-Compared).Count
+    $imageButton.Enabled = $ready -gt 0
+    $imageButton.Text = if ($ready -gt 1) { "ดูภาพเทียบ ($ready)" } else { 'ดูภาพเทียบ' }
     if (-not $f) { return }
     $r = $f.Result
     $mbps = { param($bytes) '{0:n1} Mbps' -f ($bytes * 8 / $f.Info.Seconds / 1e6) }
@@ -239,10 +313,11 @@ function Update-Table {
     $lines = if ($r) {
         $change = 1 - $r.new / $r.old
         $diff = if ($change -ge 0) { 'เล็กลง {0:p0}' -f $change } else { 'ใหญ่ขึ้น {0:p0}' -f -$change }
-        $look = if ($f.Info.Hdr) { 'วัดกับหนัง HDR ไม่ได้' } elseif ($null -eq $r.score) { 'วัดเฉพาะตอนลองตัวอย่าง' } elseif ($r.score -ge 95) { 'แทบดูไม่ออก' } elseif ($r.score -ge 90) { 'ต่างเล็กน้อย' } elseif ($r.score -ge 80) { 'เริ่มเห็นความต่าง' } else { 'เสียชัดเจน ควรเพิ่มขนาด' }
+        $look = if ($f.Info.Hdr) { 'วัดกับหนัง HDR ไม่ได้' } elseif ($null -eq $r.score) { 'วัดเฉพาะตอนลองตัวอย่าง' } else { Get-ScoreText $r.score }
         , @('ขนาดทั้งเรื่อง', ('{0:n2} GB' -f ($r.old / 1e9)), ('{0}{1:n2} GB' -f $about, ($r.new / 1e9)), $diff)
         , @('ข้อมูลต่อวินาที (บิตเรตรวม)', (& $mbps $r.old), "$about$(& $mbps $r.new)", $diff)
-        , @('คะแนนภาพเทียบต้นฉบับ (VMAF)', '100 (เต็ม)', $(if ($null -ne $r.score) { "$($r.score)" } else { '-' }), $look)
+        , @('คะแนนภาพเทียบต้นฉบับ (VMAF)', '100 (เต็ม)', $(if ($null -ne $r.score) { "เฉลี่ย $($r.score) จาก $($r.spots) จุด" } else { '-' }), $look)
+        if ($null -ne $r.worst) { , @('ช่วงที่แย่สุดที่วัดเจอ', "เวลา $(Format-Time $r.worstAt)", "$($r.worst)", (Get-ScoreText $r.worst)) }
     }
     else {
         , @('ขนาดทั้งเรื่อง', ('{0:n2} GB' -f ($f.Bytes / 1e9)), '-', 'กด "ลองตัวอย่าง" เพื่อดูตัวเลข')
@@ -270,9 +345,10 @@ function Add-Files($paths) {
         $info = Read-Video $file.FullName
         $note = if (-not $info) { 'อ่านไฟล์ไม่ได้' } elseif ($info.Warning) { $info.Warning } else { 'รอ' }
         $time = if ($info) { [TimeSpan]::FromSeconds([int]$info.Seconds).ToString() } else { '-' }
-        $row = New-Object Windows.Forms.ListViewItem (, [string[]]($file.Name, ('{0:n1} GB' -f ($file.Length / 1e9)), $time, $(if ($info) { $info.Codec } else { '-' }), $note, ''))
+        $row = New-Object Windows.Forms.ListViewItem (, [string[]]($file.Name, ('{0:n1} GB' -f ($file.Length / 1e9)), $time, $(if ($info) { $info.Codec } else { '-' }), $note, '', ''))
         $row.ToolTipText = $file.FullName
-        $row.Tag = @{ Path = $file.FullName; Name = $file.Name; Bytes = $file.Length; Info = $info; Note = $note; Result = $null
+        $row.Tag = @{ State = $(if ($info) { 'Idle' } else { 'Fail' }); Image = $null; Own = $null  # Own = ขนาดหรือคุณภาพที่ตั้งแยกไว้
+            Path = $file.FullName; Name = $file.Name; Bytes = $file.Length; Info = $info; Note = $note; Result = $null
             Rates = $(if ($info) { Measure-Tracks $file.FullName $info })
             Audio = @($info.AudioTracks | ForEach-Object { $_.Number })
         }
@@ -281,17 +357,33 @@ function Add-Files($paths) {
     $form.Cursor = 'Default'
     $bar.Value = 0; $status.Text = 'พร้อมใช้งาน'
     Update-Numbers
+    Update-Plans
     Update-View
 }
 
 # ---------- ทำงาน ----------
 function Set-Busy($busy) {
-    foreach ($c in $addButton, $removeButton, $bySize, $byQuality, $outButton, $sampleButton, $startButton, $resBox, $audioList) { $c.Enabled = -not $busy }
-    $sizeBox.Enabled = -not $busy -and $bySize.Checked
-    $qualityBox.Enabled = -not $busy -and $byQuality.Checked
     $stopButton.Enabled = $busy
+    Update-Enabled
     # กันเครื่องหลับระหว่างแปลง
     [void][Native.Win]::SetThreadExecutionState($(if ($busy) { [uint32]'0x80000001' } else { [uint32]'0x80000000' }))
+}
+# สถานะของแถว พร้อมสีที่บอกได้จากไกลๆ
+function Set-Row($row, $state, $text) {
+    $row.Tag.State = $state
+    if ($row.SubItems[4].Text -ne $text) { $row.SubItems[4].Text = $text }
+    Update-RowColor $row
+}
+function Update-RowColor($row) {
+    $colors = if (Test-DarkMode) { $stateColors.Dark } else { $stateColors.Light }
+    $row.UseItemStyleForSubItems = $false
+    $row.SubItems[4].ForeColor = [Drawing.ColorTranslator]::FromHtml($colors[$row.Tag.State])
+    foreach ($n in 0, 1, 2, 3, 5) { $row.SubItems[$n].ForeColor = $list.ForeColor }
+    $row.SubItems[6].ForeColor = if ($row.Tag.Own) { [Drawing.ColorTranslator]::FromHtml($colors.Run) } else { $list.ForeColor }
+}
+function Update-Queue {
+    $n = 0
+    foreach ($row in $job.Queue) { $n++; Set-Row $row 'Wait' "รอคิวที่ $n" }
 }
 function Start-Queue($rows, $sample) {
     $rows = @($rows | Where-Object { $_.Tag.Info })
@@ -302,21 +394,38 @@ function Start-Queue($rows, $sample) {
         if (-not (Confirm-User "$names`n`nแปลงซ้ำช่วยลดขนาดได้ แต่ภาพจะเสียรายละเอียดเพิ่ม (ต้นฉบับยังอยู่ครบ) ทำต่อไหม?")) { return }
     }
     $job.Queue.Clear(); $job.Sample = $sample; $job.Stop = $false
-    foreach ($row in $rows) { $job.Queue.Enqueue($row); $row.SubItems[4].Text = 'รอคิว' }
+    foreach ($row in $rows) { $job.Queue.Enqueue($row) }
+    $job.Rows = $rows; $job.Total = [Diagnostics.Stopwatch]::StartNew()
     Set-Busy $true
     Start-Next
 }
+# ผลรวมของทั้งรอบ
+function Get-Summary {
+    $done = @($job.Rows | Where-Object { $_.Tag.State -eq 'Done' })
+    $failed = @($job.Rows | Where-Object { $_.Tag.State -eq 'Fail' }).Count
+    $text = $(if ($job.Stop) { 'หยุดแล้ว' } else { 'เสร็จแล้ว' }) + " $($done.Count) จาก $($job.Rows.Count) ไฟล์"
+    $made = @($done | Where-Object { $_.Tag.Result -and -not $_.Tag.Result.sample } | ForEach-Object { $_.Tag.Result })
+    if ($made) {
+        $old = ($made | Measure-Object old -Sum).Sum / 1e9; $new = ($made | Measure-Object new -Sum).Sum / 1e9
+        $text += '  รวม {0:n1} GB เหลือ {1:n1} GB' -f $old, $new
+        if ($new -lt $old) { $text += ' ประหยัดได้ {0:n1} GB' -f ($old - $new) }
+    }
+    if ($failed) { $text += "  ไม่สำเร็จ $failed ไฟล์ (แถวสีแดง ชี้เมาส์เพื่อดูสาเหตุ)" }
+    $text + "  ใช้เวลา $(Format-Time $job.Total.Elapsed.TotalSeconds)"
+}
+function Get-Place { "ไฟล์ $([array]::IndexOf($job.Rows, $job.Row) + 1) จาก $($job.Rows.Count)" }
 function Start-Next {
     if ($job.Queue.Count -eq 0) {
         Set-Busy $false; $timer.Stop()
-        $status.Text = if ($job.Stop) { 'หยุดแล้ว' } else { 'เสร็จทุกไฟล์แล้ว ดูผลในช่องสถานะ' }
+        $status.Text = Get-Summary; $form.Text = 'H.265 Converter'
         return
     }
     $row = $job.Row = $job.Queue.Dequeue()
     $job.Dir = (New-Item -ItemType Directory (Join-Path $env:TEMP ('h265-' + [guid]::NewGuid().ToString('N')))).FullName
     $line = "-NoProfile -ExecutionPolicy Bypass -File `"$engine`" `"$($row.Tag.Path)`" -Force -StatusDir `"$($job.Dir)`""
-    if ($bySize.Checked) { $line += ' -SizeGB ' + $sizeBox.Value.ToString([Globalization.CultureInfo]::InvariantCulture) }
-    else { $line += ' -Quality ' + $qualities[$qualityBox.SelectedIndex].Value }
+    $plan = Get-Plan $row.Tag
+    if ($plan.BySize) { $line += ' -SizeGB ' + $plan.GB.ToString([Globalization.CultureInfo]::InvariantCulture) }
+    else { $line += ' -Quality ' + $qualities[$plan.Quality].Value }
     if (Get-ChosenLines) { $line += " -Lines $(Get-ChosenLines)" }
     if ($row.Tag.Audio.Count -lt $row.Tag.Info.AudioTracks.Count) { $line += ' -Audio ' + ($row.Tag.Audio -join ',') }
     if ($job.Sample) { $line += ' -Sample' }
@@ -324,8 +433,8 @@ function Start-Next {
     $job.Clock = [Diagnostics.Stopwatch]::StartNew()
     $job.Process = Start-Process powershell -ArgumentList $line -WindowStyle Hidden -PassThru -RedirectStandardOutput "$($job.Dir)\log.txt" -RedirectStandardError "$($job.Dir)\error.txt"
     [void]$job.Process.Handle  # ไม่งั้นอ่าน ExitCode ไม่ได้
-    $row.SubItems[4].Text = 'กำลังแปลง'; $bar.Value = 0
-    $status.Text = "กำลังเตรียม: $($row.Text)"
+    Set-Row $row 'Run' 'กำลังเตรียม'; $row.EnsureVisible(); Update-Queue; $bar.Value = 0
+    $status.Text = "$(Get-Place)  กำลังเตรียม  $($row.Text)"
     Update-View
     $timer.Start()
 }
@@ -335,11 +444,18 @@ function Read-Status($name) {
 }
 function Stop-Conversion {
     $job.Stop = $true
-    foreach ($row in $job.Queue) { $row.SubItems[4].Text = $row.Tag.Note }
+    foreach ($row in $job.Queue) { Set-Row $row 'Idle' $row.Tag.Note }
     $job.Queue.Clear()
     if ($job.Process -and -not $job.Process.HasExited) { & taskkill /T /F /PID $job.Process.Id *> $null; $job.Process.WaitForExit() }
 }
 function Update-Progress {
+    $check = Read-Status 'check.json'
+    if ($check) {
+        $bar.Value = [int](1000 * ($check.spot - 1) / $check.count)
+        Set-Row $job.Row 'Run' "วัดคะแนนภาพ $($check.spot)/$($check.count)"
+        $status.Text = "$(Get-Place)  วัดคะแนนภาพ จุดที่ $($check.spot) จาก $($check.count)  $($job.Row.Text)"
+        return
+    }
     $info = Read-Status 'job.json'
     if (-not $info) { return }
     $tail = @(Get-Content -LiteralPath "$($job.Dir)\progress.txt" -Tail 30 -ErrorAction SilentlyContinue)
@@ -350,12 +466,21 @@ function Update-Progress {
     $bar.Value = [int]($part * 1000)
     $left = if ($part -gt 0.005) { 'เหลืออีกราว ' + [TimeSpan]::FromSeconds([int]($job.Clock.Elapsed.TotalSeconds * (1 - $part) / $part)).ToString() } else { 'กำลังคำนวณเวลา' }
     if ($part -ge 1) { $left = 'กำลังตรวจผล' }
-    $status.Text = '{0:p0}  {1}  {2}' -f $part, $left, $job.Row.Text
+    elseif ($part -gt 0.005 -and -not $job.Sample -and $job.Queue.Count) {
+        # ไฟล์ที่รออยู่คิดจากความเร็วของไฟล์นี้
+        $speed = $job.Row.Tag.Info.Seconds * $part / $job.Clock.Elapsed.TotalSeconds
+        $rest = $job.Row.Tag.Info.Seconds * (1 - $part)
+        foreach ($row in $job.Queue) { $rest += $row.Tag.Info.Seconds }
+        $left += "  ทั้งหมดราว $(Format-Time ($rest / $speed))"
+    }
+    Set-Row $job.Row 'Run' ('กำลังแปลง {0:p0}' -f $part)
+    $form.Text = '{0:p0} ({1}) H.265 Converter' -f $part, (Get-Place)
+    $status.Text = '{0}  {1:p0}  {2}  {3}' -f (Get-Place), $part, $left, $job.Row.Text
 }
-function Remove-Partial($path) {
+function Remove-Leftover($path) {
     # ffmpeg ใช้เวลาครู่หนึ่งกว่าจะปล่อยไฟล์
     for ($n = 0; $n -lt 50 -and (Test-Path -LiteralPath $path); $n++) {
-        Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $path) { Start-Sleep -Milliseconds 200 }
     }
     -not (Test-Path -LiteralPath $path)
@@ -365,28 +490,51 @@ function Complete-Row {
     $result = Read-Status 'result.json'
     if ($job.Stop) {
         $started = Read-Status 'job.json'
-        $text = 'หยุดแล้ว'; $bar.Value = 0
-        if ($started -and -not (Remove-Partial $started.partial)) { $text = 'หยุดแล้ว แต่ลบไฟล์ค้างไม่ได้'; $row.ToolTipText = $started.partial }
+        $state = 'Idle'; $text = 'หยุดแล้ว'; $bar.Value = 0
+        if ($started -and -not (Remove-Leftover $started.partial)) { $text = 'หยุดแล้ว แต่ลบไฟล์ค้างไม่ได้'; $row.ToolTipText = $started.partial }
     }
     elseif ($job.Process.ExitCode -eq 0) {
-        $text = $result.message; $bar.Value = 1000
+        $state = 'Done'; $text = $result.message; $bar.Value = 1000
+        $row.ToolTipText = "$($row.Tag.Path)`n$text"
+        if ($result.sample) { $text = 'ตัวอย่าง {0:n1} GB{1}' -f ($result.new / 1e9), $(if ($null -ne $result.score) { " คะแนน $($result.score)" }) }
+        elseif (-not $result.skipped) { $text = if ($result.new -lt $result.old) { 'เหลือ {0:n2} GB ({1:p0} ของเดิม)' -f ($result.new / 1e9), ($result.new / $result.old) } else { 'ไม่เล็กลง ใช้ต้นฉบับดีกว่า' } }
         if ($result.out) { $job.Last = $result.out; $openButton.Enabled = $true }
-        if (-not $result.skipped) { $row.Tag.Result = $result }
+        if (-not $result.skipped) {
+            $row.Tag.Result = $result
+            $row.Tag.Image = if ($result.image) { [IO.File]::ReadAllBytes("$($job.Dir)\compare.png") }
+        }
     }
     else {
         $why = @(Get-Content -LiteralPath "$($job.Dir)\error.txt" -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_.Trim() })
-        $text = 'ไม่สำเร็จ: ' + $(if ($result) { $result.message } elseif ($why) { $why[0] } else { 'ไม่ทราบสาเหตุ' })
+        $state = 'Fail'; $text = 'ไม่สำเร็จ: ' + $(if ($result) { $result.message } elseif ($why) { $why[0] } else { 'ไม่ทราบสาเหตุ' })
         $row.ToolTipText = (@($row.Tag.Path, $text) + ($why | Select-Object -Last 8)) -join "`n"
     }
-    $row.SubItems[4].Text = $text
+    Set-Row $row $state $text
     Update-Table
-    Remove-Item -LiteralPath $job.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    [void](Remove-Leftover $job.Dir)
 }
 
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 500
 $timer.Add_Tick({
     if ($job.Process.HasExited) { $timer.Stop(); $job.Process.WaitForExit(); Complete-Row; Start-Next } else { Update-Progress }
+})
+# คีย์ลัด ระหว่างแปลงปุ่มที่ปิดอยู่จะไม่ทำอะไร เพราะ PerformClick ไม่กดปุ่มที่ปิด
+$form.KeyPreview = $true
+$form.Add_KeyDown({
+    $typing = $form.ActiveControl -in $sizeBox, $outBox
+    $action = switch ("$($_.KeyData)") {
+        'O, Control' { $addButton }
+        'F5' { $sampleButton }
+        'F6' { $imageButton }
+        'Return, Control' { $startButton }
+        'Escape' { $stopButton }
+        'Delete' { if (-not $typing -and $list.SelectedItems.Count) { $removeButton } }
+        'A, Control' { if (-not $typing) { $list } }
+    }
+    if (-not $action) { return }
+    $_.Handled = $true; $_.SuppressKeyPress = $true
+    if ($action -eq $list) { [void]$list.Focus(); foreach ($row in $list.Items) { $row.Selected = $true } } else { $action.PerformClick() }
 })
 $form.Add_DragEnter({ if ($startButton.Enabled -and $_.Data.GetDataPresent('FileDrop')) { $_.Effect = 'Copy' } })
 $form.Add_DragDrop({ Add-Files $_.Data.GetData('FileDrop') })
@@ -421,6 +569,17 @@ $sampleButton.Add_Click({
 })
 $startButton.Add_Click({ Start-Queue @($list.Items) $false })
 $stopButton.Add_Click({ if (Confirm-User 'หยุดแปลง? ไฟล์ที่ทำค้างอยู่จะถูกลบ (ต้นฉบับไม่ถูกแตะ)') { Stop-Conversion } })
+$imageButton.Add_Click({
+    $files = @(Get-Compared)
+    $items = foreach ($f in $files) {
+        $r = $f.Result
+        [pscustomobject]@{ Name = "$($f.Name)  (เฉลี่ย $($r.score))"; Image = $f.Image
+            About = "แปลงเป็น $(Get-PlanText $f)  ภาพจากช่วงที่แย่สุดที่วัดเจอ เวลา $(Format-Time $r.worstAt)  คะแนนช่วงนี้ $($r.worst)  เฉลี่ย $($r.score) จาก $($r.spots) จุด" }
+    }
+    $window = New-CompareForm $items ([math]::Max(0, [array]::IndexOf($files, $ui.File)))
+    Set-FormTheme $window | Out-Null
+    try { [void]$window.ShowDialog($form) } finally { $window.Dispose() }
+})
 $openButton.Add_Click({ if (Test-Path -LiteralPath $job.Last) { & explorer.exe "/select,`"$($job.Last)`"" } })
 $form.Add_FormClosing({
     if ($stopButton.Enabled) {
@@ -431,6 +590,7 @@ function Update-Theme {
     $colors = Set-FormTheme $form
     $noteLabel.BackColor = $colors.Note
     $keep.ForeColor = $colors.Dim
+    foreach ($row in $list.Items) { Update-RowColor $row }
 }
 $form.ResumeLayout($false)
 Update-Theme

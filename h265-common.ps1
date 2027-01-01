@@ -3,6 +3,9 @@
 
 $videoTypes = '.mkv', '.mp4', '.m4v', '.mov', '.avi', '.ts', '.m2ts', '.wmv', '.webm', '.mpg', '.mpeg', '.flv'
 
+# เวลาในเรื่องแบบที่โปรแกรมเล่นแสดง
+function Format-Time($seconds) { [TimeSpan]::FromSeconds([math]::Floor($seconds)).ToString() }
+
 # จาก PATH ก่อน แล้วค่อย ~/Tools; ไม่พบคืน $null
 function Find-Tool($name) {
     $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
