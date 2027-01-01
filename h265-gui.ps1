@@ -10,18 +10,16 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 . (Join-Path $PSScriptRoot 'h265-common.ps1')
 . (Join-Path $PSScriptRoot 'theme.ps1')
 . (Join-Path $PSScriptRoot 'compare.ps1')
+. (Join-Path $PSScriptRoot 'audio.ps1')
 $engine = Join-Path $PSScriptRoot 'to-h265.ps1'
 $common = @{ BySize = $false; GB = 14.0; Quality = 1 }  # ค่าที่ใช้กับทุกไฟล์ที่ไม่ได้ตั้งแยก
-$ui = @{ File = $null; Loading = $false; Others = 0; Hold = $false }  # File = ไฟล์ที่ช่องตัวเลือกกำลังแสดง Others = ไฟล์อื่นที่เลือกเสียงต่างไป Hold = กำลังเลือกหลายแถว
+# File = ไฟล์ที่ช่องตัวเลือกกำลังแสดง Others = ไฟล์ที่ปุ่มเลือกเสียงจะเปลี่ยน Lacking = ไฟล์ที่ไม่มีภาษาที่เลือกครบ Waiting = รอวาดหลังเลือกแถว
+$ui = @{ File = $null; Loading = $false; Others = 0; Lacking = 0; Waiting = $false }
 $qualities = @(
     [pscustomobject]@{ Value = 22; Name = 'สูง (ไฟล์ใหญ่)'; Note = 'สูง: ภาพใกล้ต้นฉบับที่สุด แต่ไฟล์ใหญ่ และอาจไม่เล็กลงเลย' }
     [pscustomobject]@{ Value = 26; Name = 'กลาง'; Note = 'กลาง: ภาพดี ไฟล์มักเล็กลง เหมาะเมื่อไม่แน่ใจจะเลือกอะไร' }
     [pscustomobject]@{ Value = 30; Name = 'ประหยัดพื้นที่ (ไฟล์เล็ก)'; Note = 'ประหยัดพื้นที่: ไฟล์เล็กที่สุด ภาพเสียรายละเอียดบ้าง เห็นได้ในฉากมืดหรือเคลื่อนไหวเร็ว' }
 )
-$languages = @{}
-foreach ($l in @('tha th', 'ไทย', 'Thai'), @('eng en', 'อังกฤษ', 'English'), @('jpn ja', 'ญี่ปุ่น', 'Japanese'), @('kor ko', 'เกาหลี', 'Korean'), @('chi zho zh', 'จีน', 'Chinese'), @('und', 'ไม่ระบุภาษา', 'Undetermined')) {
-    foreach ($code in $l[0].Split(' ')) { $languages[$code] = $l[1], $l[2] }
-}
 $job = @{ Queue = New-Object System.Collections.Queue; Row = $null; Process = $null; Dir = $null; Clock = $null; Sample = $false; Stop = $false
     Rows = @(); Total = $null }  # Rows = ทุกไฟล์ของรอบนี้ Total = นาฬิกาของทั้งรอบ
 
@@ -54,9 +52,10 @@ $countLabel.TextAlign = 'TopRight'
 $list = Add-Control ListView '' 16 58 948 130 'Top,Bottom,Left,Right'
 $list.View = 'Details'; $list.FullRowSelect = $true; $list.HideSelection = $false; $list.ShowItemToolTips = $true
 foreach ($col in @('ไฟล์', 207), @('ขนาด', 72), @('ความยาว', 74), @('ชนิดเดิม', 70), @('สถานะ', 180), @('ที่', 36), @('แปลงเป็น', 124), @('เก็บเสียง', 160)) { [void]$list.Columns.Add($col[0], $col[1]) }
+$cell = @{ Status = 4; Number = 5; Plan = 6; Audio = 7 }
 # เลขแถวเก็บเป็นช่องสุดท้ายแต่แสดงหน้าสุด ชื่อไฟล์จึงยังเป็นข้อความหลักของแถว
-$list.Columns[5].DisplayIndex = 0; $list.Columns[5].TextAlign = 'Right'
-$list.Columns[6].DisplayIndex = 5; $list.Columns[7].DisplayIndex = 6
+$list.Columns[$cell.Number].DisplayIndex = 0; $list.Columns[$cell.Number].TextAlign = 'Right'
+$list.Columns[$cell.Plan].DisplayIndex = 5; $list.Columns[$cell.Audio].DisplayIndex = 6
 
 $bySize = Add-Control RadioButton 'กำหนดขนาดต่อไฟล์' 16 196 170 28 'Bottom,Left'
 $sizeBox = Add-Control NumericUpDown '' 190 196 80 28 'Bottom,Left'
@@ -174,13 +173,16 @@ function Save-Plan($scope) {
     Show-Plan
     Update-Options
 }
-# ช่องที่บอกว่าแต่ละไฟล์จะถูกแปลงยังไง; $audio = คิดช่องเก็บเสียงใหม่ด้วย ซึ่งช้าเมื่อไฟล์เยอะ
-function Update-Plans($audio) {
+# ช่องแปลงเป็นของทุกไฟล์
+function Update-Plans {
     foreach ($row in $list.Items) {
-        $row.SubItems[6].Text = if ($row.Tag.Info) { Get-PlanText $row.Tag } else { '-' }
-        if ($audio) { $row.SubItems[7].Text = if ($row.Tag.Info) { Get-AudioText $row.Tag } else { '-' } }
+        $row.SubItems[$cell.Plan].Text = if ($row.Tag.Info) { Get-PlanText $row.Tag } else { '-' }
         Update-RowColor $row
     }
+}
+function Update-AudioCell($row) {
+    $row.SubItems[$cell.Audio].Text = if ($row.Tag.Info) { Get-AudioText $row.Tag } else { '-' }
+    Update-RowColor $row
 }
 function Update-Enabled {
     $free = -not $stopButton.Enabled
@@ -192,10 +194,6 @@ function Update-Enabled {
 }
 
 function Get-ChosenLines { $resolutions[$resBox.SelectedIndex].Lines }
-function Get-LanguageName($code) {
-    if (-not $code) { $code = 'und' }
-    if ($languages[$code]) { $languages[$code][0] } else { $code }
-}
 function Format-Size($bytes) { if ($bytes -ge 1e8) { '{0:n2} GB' -f ($bytes / 1e9) } else { '{0:n0} MB' -f ($bytes / 1e6) } }
 function Get-TrackText($f, $t) {
     $name = Get-LanguageName $t.Language
@@ -207,66 +205,42 @@ function Get-TrackText($f, $t) {
     if ($t.Title -and $known -notcontains $t.Title.Trim()) { $text += "  - $($t.Title)" }
     $text
 }
-# เสียงที่เก็บแบบสั้น
-function Get-KeptNames($f) {
-    $all = @($f.Info.AudioTracks)
-    if (-not $all) { return 'ไม่มีเสียง' }
-    $groups = @($all | Where-Object { $f.Audio -contains $_.Number } | Group-Object { Get-LanguageName $_.Language })
-    if ($groups.Count -gt 2) { "$($f.Audio.Count) จาก $($all.Count) เสียง" }
-    else { ($groups | ForEach-Object { if ($_.Count -gt 1) { "$($_.Name) x$($_.Count)" } else { $_.Name } }) -join ' + ' }
-}
-function Get-AudioText($f) { if ($f.Missing) { "$($f.Missing) เก็บ$(Get-KeptNames $f)" } else { Get-KeptNames $f } }
-# ถ้าให้ $to เลือกเสียงแบบเดียวกับ $from จะได้แทร็กไหน; Missing = สิ่งที่ $to ไม่มี
-function Get-AudioChoice($from, $to) {
-    $all = @($to.Info.AudioTracks | ForEach-Object { $_.Number })
-    if ($from.Audio.Count -eq @($from.Info.AudioTracks).Count) { return @{ Audio = $all; Missing = $null } }
-    if ($from.Layout -eq $to.Layout) { return @{ Audio = @($from.Audio); Missing = $null } }
-    # เสียงคนละชุด ลำดับแทร็กเทียบกันไม่ได้ ต้องดูที่ภาษา แทร็กที่ไม่ระบุภาษาจึงจับคู่ไม่ได้
-    $names = @($from.Info.AudioTracks | Where-Object { $from.Audio -contains $_.Number -and $_.Language -notin '', 'und' } | ForEach-Object { Get-LanguageName $_.Language } | Select-Object -Unique)
-    $kept = @($to.Info.AudioTracks | Where-Object { $names -contains (Get-LanguageName $_.Language) })
-    $found = @($kept | ForEach-Object { Get-LanguageName $_.Language })
-    $lost = @($names | Where-Object { $found -notcontains $_ })
-    @{
-        Audio = $(if ($kept) { @($kept | ForEach-Object { $_.Number }) } else { @($to.Audio) })
-        Missing = $(if ($lost) { 'ไม่มี' + ($lost -join ', ') } elseif (-not $kept) { 'จับคู่ไม่ได้' })
+# สิ่งที่ปุ่มใช้กับทุกไฟล์จะเปลี่ยน: ไฟล์ที่เลือกไว้ถ้าเลือกหลายไฟล์ ไม่งั้นทุกไฟล์
+function Get-AudioChanges {
+    if (-not $ui.File -or -not $ui.File.Audio) { return }
+    $rows = if ($list.SelectedItems.Count -gt 1) { $list.SelectedItems } else { $list.Items }
+    foreach ($row in $rows) {
+        $f = $row.Tag
+        if (-not $f.Audio -or $f -eq $ui.File) { continue }
+        $choice = Get-AudioChoice $ui.File $f
+        $other = ($choice.Audio -join ',') -ne ($f.Audio -join ',')
+        # ข้อความเตือนเก่าที่ไม่ตรงกับที่เลือกตอนนี้ก็ต้องกดให้ปรับได้
+        [pscustomobject]@{ File = $f; Choice = $choice; Other = $other; Differs = $other -or $choice.Missing -ne $f.Missing }
     }
 }
-# แถวที่ปุ่ม "ใช้กับทุกไฟล์" มีผล: ไฟล์ที่เลือกไว้ถ้าเลือกหลายไฟล์ ไม่งั้นทุกไฟล์
-function Get-AudioRows {
-    $rows = if ($list.SelectedItems.Count -gt 1) { $list.SelectedItems } else { $list.Items }
-    @($rows | Where-Object { $_.Tag.Info -and $_.Tag.Info.AudioTracks -and $_.Tag -ne $ui.File })
-}
-# บอกว่าไฟล์อื่นเลือกเสียงต่างจากไฟล์นี้ไหม และปุ่มจะทำอะไร
+# บอกว่ากำลังตั้งเสียงของไฟล์ไหน และปุ่มใช้กับทุกไฟล์จะทำอะไร
 function Update-AudioAll {
     $f = $ui.File
-    $rows = @(if ($f -and $f.Audio) { Get-AudioRows })
-    $ui.Others = 0; $lacking = 0
-    foreach ($row in $rows) {
-        $choice = Get-AudioChoice $f $row.Tag
-        if (($choice.Audio -join ',') -ne ($row.Tag.Audio -join ',')) { $ui.Others++ }
-        if ($choice.Missing) { $lacking++ }
-    }
+    $changes = @(Get-AudioChanges)
+    $ui.Others = @($changes | Where-Object { $_.Differs }).Count
+    $ui.Lacking = @($changes | Where-Object { $_.Choice.Missing }).Count
     $audioLabel.Text = if ($f) { "แทร็กเสียง`nของไฟล์ที่ $((Get-ShownRow).Index + 1)" } else { 'แทร็กเสียง' }
-    $audioAllButton.Visible = $rows.Count -gt 0
-    $where = if ($list.SelectedItems.Count -gt 1) { "$($rows.Count + 1) ไฟล์ที่เลือก" } else { 'ทุกไฟล์' }
+    $audioAllButton.Visible = $changes.Count -gt 0
+    $where = if ($list.SelectedItems.Count -gt 1) { "$($changes.Count + 1) ไฟล์ที่เลือก" } else { 'ทุกไฟล์' }
     $audioAllButton.Text = if (-not $ui.Others) { "$where เลือกเสียงแบบเดียวกันแล้ว" }
     elseif ($f.Audio.Count -eq $f.Info.AudioTracks.Count) { "เก็บเสียงครบทุกแทร็กใน $where" }
     else { "เก็บเฉพาะ $(Get-KeptNames $f) ใน $where" }
-    $audioAllButton.Enabled = $ui.Others -and -not $stopButton.Enabled
-    $audioHint.Text = if ($ui.Others) { "อีก $($ui.Others) ไฟล์ยังเก็บเสียงต่างจากไฟล์นี้ (ดูช่องเก็บเสียงด้านบน)`nกดปุ่มด้านล่างถ้าอยากให้เหมือนกัน$(if ($lacking) { " มี $lacking ไฟล์ที่ไม่มีภาษานี้ครบ" })" }
-    elseif ($f) { Get-AudioHint $f } else { '' }
 }
 function Set-AudioAll {
-    $missing = 0; $rows = @(Get-AudioRows)
-    foreach ($row in $rows) {
-        $choice = Get-AudioChoice $ui.File $row.Tag
-        if (($choice.Audio -join ',') -ne ($row.Tag.Audio -join ',')) { $row.Tag.Audio = $choice.Audio; $row.Tag.Result = $null }
-        $row.Tag.Missing = $choice.Missing
-        if ($choice.Missing) { $missing++ }
+    $changes = @(Get-AudioChanges)
+    foreach ($c in $changes) {
+        $c.File.Audio = $c.Choice.Audio; $c.File.Missing = $c.Choice.Missing
+        if ($c.Other) { $c.File.Result = $null }
     }
-    $status.Text = "ตั้งเสียงแล้ว $($rows.Count + 1) ไฟล์"
+    $missing = @($changes | Where-Object { $_.Choice.Missing }).Count
+    $status.Text = "ตั้งเสียงแล้ว $($changes.Count + 1) ไฟล์"
     if ($missing) { $status.Text += "  มี $missing ไฟล์ที่เสียงไม่ตรงทั้งหมด ดูสีแดงในช่องเก็บเสียง" }
-    Update-Plans $true
+    foreach ($row in $list.Items) { Update-AudioCell $row }
     Update-View
 }
 # เติมรายการเสียงของไฟล์ที่แสดง โดยไม่ให้นับเป็นการเลือกของผู้ใช้
@@ -338,7 +312,8 @@ function Get-ModeNote($f) {
 function Update-Options {
     $f = $ui.File
     $resLabel.Text = if ($f) { Get-ResolutionHint $f } else { '' }
-    Update-AudioAll
+    $audioHint.Text = if ($ui.Others) { "อีก $($ui.Others) ไฟล์ยังเก็บเสียงต่างจากไฟล์นี้ (ดูช่องเก็บเสียงด้านบน)`nกดปุ่มด้านล่างถ้าอยากให้เหมือนกัน$(if ($ui.Lacking) { " มี $($ui.Lacking) ไฟล์ที่ไม่มีภาษานี้ครบ" })" }
+    elseif ($f) { Get-AudioHint $f } else { '' }
     $noteLabel.Text = @(Get-ModeNote $f) -join "`n"
     Update-Table
 }
@@ -347,6 +322,7 @@ function Update-View {
     $row = Get-ShownRow
     $ui.File = if ($row -and $row.Tag.Info) { $row.Tag }
     Update-AudioList
+    Update-AudioAll
     Show-Plan
     Update-Options
 }
@@ -399,7 +375,7 @@ function Update-Table {
 
 # ---------- รายการไฟล์ ----------
 function Update-Numbers {
-    foreach ($row in $list.Items) { $row.SubItems[5].Text = "$($row.Index + 1)" }
+    foreach ($row in $list.Items) { $row.SubItems[$cell.Number].Text = "$($row.Index + 1)" }
     $countLabel.Text = "รวม $($list.Items.Count) ไฟล์"
 }
 function Add-Files($paths) {
@@ -421,14 +397,15 @@ function Add-Files($paths) {
             Path = $file.FullName; Name = $file.Name; Bytes = $file.Length; Info = $info; Note = $note; Result = $null
             Rates = $(if ($info) { Measure-Tracks $file.FullName $info })
             Audio = @($info.AudioTracks | ForEach-Object { $_.Number }); Missing = $null
-            Layout = @($info.AudioTracks | ForEach-Object { $_.Language, $_.Codec, $_.Channels, $_.Title -join '|' }) -join "`n"  # เหมือนกัน = เสียงชุดเดียวกัน
+            Layout = Get-AudioLayout $info
         }
         [void]$list.Items.Add($row)
+        Update-AudioCell $row
     }
     $form.Cursor = 'Default'
     $bar.Value = 0; $status.Text = 'พร้อมใช้งาน'
     Update-Numbers
-    Update-Plans $true
+    Update-Plans
     Update-View
 }
 
@@ -441,16 +418,16 @@ function Set-Busy($busy) {
 }
 # สถานะของแถว พร้อมสีที่บอกได้จากไกลๆ
 function Set-Row($row, $state, $text) {
-    if ($row.Tag.State -eq $state -and $row.SubItems[4].Text -eq $text) { return }  # ลงค่าเดิมซ้ำทำให้แถวกะพริบ
-    $row.Tag.State = $state; $row.SubItems[4].Text = $text
+    if ($row.Tag.State -eq $state -and $row.SubItems[$cell.Status].Text -eq $text) { return }  # ลงค่าเดิมซ้ำทำให้แถวกะพริบ
+    $row.Tag.State = $state; $row.SubItems[$cell.Status].Text = $text
     Update-RowColor $row
 }
 function Update-RowColor($row) {
     $row.UseItemStyleForSubItems = $false
-    $row.SubItems[4].ForeColor = Get-StateColor $row.Tag.State
-    foreach ($n in 0, 1, 2, 3, 5) { $row.SubItems[$n].ForeColor = $list.ForeColor }
-    $row.SubItems[6].ForeColor = if ($row.Tag.Own) { Get-StateColor 'Run' } else { $list.ForeColor }
-    $row.SubItems[7].ForeColor = if ($row.Tag.Missing) { Get-StateColor 'Fail' } elseif ($row.Tag.Info -and $row.Tag.Audio.Count -lt $row.Tag.Info.AudioTracks.Count) { Get-StateColor 'Run' } else { $list.ForeColor }
+    $row.SubItems[$cell.Status].ForeColor = Get-StateColor $row.Tag.State
+    foreach ($n in 0, 1, 2, 3, $cell.Number) { $row.SubItems[$n].ForeColor = $list.ForeColor }
+    $row.SubItems[$cell.Plan].ForeColor = if ($row.Tag.Own) { Get-StateColor 'Run' } else { $list.ForeColor }
+    $row.SubItems[$cell.Audio].ForeColor = if ($row.Tag.Missing) { Get-StateColor 'Fail' } elseif ($row.Tag.Info -and $row.Tag.Audio.Count -lt $row.Tag.Info.AudioTracks.Count) { Get-StateColor 'Run' } else { $list.ForeColor }
 }
 function Update-Queue {
     $n = 0
@@ -607,9 +584,8 @@ $form.Add_KeyDown({
     if (-not $action -or -not $action.Enabled) { return }
     $_.Handled = $true; $_.SuppressKeyPress = $true
     if ($action -eq $list) {
-        [void]$list.Focus(); $ui.Hold = $true
+        [void]$list.Focus()
         foreach ($row in $list.Items) { $row.Selected = $true }
-        $ui.Hold = $false; Update-View
     } else { $action.PerformClick() }
 })
 $form.Add_DragEnter({ if ($startButton.Enabled -and $_.Data.GetDataPresent('FileDrop')) { $_.Effect = 'Copy' } })
@@ -620,14 +596,13 @@ $addButton.Add_Click({
     $d.Filter = 'วิดีโอ|' + (($videoTypes | ForEach-Object { "*$_" }) -join ';') + '|ทุกไฟล์|*.*'
     if ($d.ShowDialog($form) -eq 'OK') { Add-Files $d.FileNames }
 })
-$removeButton.Add_Click({
-    $ui.Hold = $true
-    foreach ($row in @($list.SelectedItems)) { $list.Items.Remove($row) }
-    $ui.Hold = $false
-    Update-Numbers; Update-View
+$removeButton.Add_Click({ foreach ($row in @($list.SelectedItems)) { $list.Items.Remove($row) }; Update-Numbers; Update-View })
+# เลือกหลายแถวพร้อมกันเกิดเหตุการณ์ทีละแถว รอให้ครบแล้ววาดครั้งเดียว
+$list.Add_SelectedIndexChanged({
+    if ($ui.Waiting) { return }
+    $ui.Waiting = $true
+    [void]$form.BeginInvoke([Action]{ $ui.Waiting = $false; Update-View })
 })
-# เลือกหลายแถวพร้อมกันเกิดเหตุการณ์ทีละแถว วาดใหม่ครั้งเดียวพอ
-$list.Add_SelectedIndexChanged({ if (-not $ui.Hold) { Update-View } })
 $audioAllButton.Add_Click({ Set-AudioAll })
 $resBox.Add_SelectedIndexChanged({ Reset-Results })
 $audioList.Add_ItemCheck({
@@ -640,7 +615,9 @@ $audioList.Add_ItemCheck({
         })
     if (-not $numbers) { $change.NewValue = $change.CurrentValue; $audioHint.Text = 'ต้องเหลือเสียงอย่างน้อย 1 แทร็ก จึงเอาออกไม่ได้'; return }
     $ui.File.Audio = $numbers; $ui.File.Missing = $null; $ui.File.Result = $null
-    Update-Plans $true
+    Update-AudioCell (Get-ShownRow)
+    Update-AudioAll
+    Update-Enabled
     Update-Options
 })
 $outButton.Add_Click({
