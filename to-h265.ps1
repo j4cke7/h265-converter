@@ -61,11 +61,11 @@ function Measure-Quality($file, $info, $target, $rate) {
     try {
         # 8% ท้ายเรื่องมักเป็นเครดิต ซึ่งได้คะแนนเกือบเต็มและทำให้ค่าเฉลี่ยสูงเกินจริง
         $count = [int][math]::Max(1, [math]::Min($spotCount, [math]::Floor($info.Seconds * 0.92 / $spotSeconds)))
+        $picture = Get-PictureOptions $info $target $rate
         $spots = @(for ($i = 0; $i -lt $count; $i++) {
                 Write-Status 'check.json' @{ spot = $i + 1; count = $count }
                 $at = [int][math]::Floor([math]::Max(0, $info.Seconds * 0.92 * ($i + 0.5) / $count - $spotSeconds / 2))
                 $clip = "$folder\$i.mkv"
-                $picture = Get-PictureOptions $info $target $rate
                 & $ffmpeg -v error -y @($picture.Decode) -ss $at -t $spotSeconds -i $file.FullName -map 0:V:0 @($picture.Encode) -fps_mode passthrough $clip
                 $got = if ($LASTEXITCODE -eq 0) { Measure-Clip $clip $file $at $info }
                 if ($got) { [pscustomobject]@{ At = $at; Clip = $clip; Score = $got.Score; Frame = $got.Frame } }
