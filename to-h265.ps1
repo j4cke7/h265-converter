@@ -1,5 +1,5 @@
 ﻿<#
-แปลงวิดีโอเป็น H.265 10-bit (.mkv) เก็บซับและ chapter ไว้ครบ เสียงเก็บทุกแทร็กหรือตามที่เลือก ไม่แตะไฟล์ต้นฉบับ
+แปลงวิดีโอเป็น H.265 10-bit (.mkv) เก็บ chapter ไว้ครบ เสียงและซับเก็บทุกแทร็กหรือตามที่เลือก ไม่แตะไฟล์ต้นฉบับ
 ใช้ผ่านหน้าต่างโปรแกรม: H265-Converter.bat หรือพิมพ์คำสั่ง:
   .\to-h265.ps1 "D:\movie.mkv"            แปลงไฟล์เดียว (ใส่หลายไฟล์หรือทั้งโฟลเดอร์ก็ได้)
   .\to-h265.ps1 "D:\movie.mkv" -Sample    ลองแค่ 60 วินาทีจากกลางเรื่อง
@@ -8,6 +8,7 @@
   -Cpu          ใช้ CPU แทนการ์ดจอ: ช้ากว่ามาก แต่มักได้ไฟล์เล็กกว่าที่คุณภาพเท่ากัน
   -Lines 1440   ย่อภาพที่ใหญ่กว่านี้: 1440 = 2K, 1080 = Full HD (ไม่ขยายภาพเล็ก)
   -Audio "1,3"  เก็บเฉพาะเสียงแทร็กที่ระบุ นับจาก 1 ตามลำดับเสียงในไฟล์ (ไม่ระบุ = เก็บทุกแทร็ก)
+  -Subs "1,3"   เก็บเฉพาะซับแทร็กที่ระบุ หรือ -Subs none เพื่อเอาซับออกหมด (ไม่ระบุ = เก็บทุกแทร็ก)
   -Force        แปลงแม้ต้นฉบับเป็น H.265/AV1 หรือ Dolby Vision
   -OutDir       โฟลเดอร์ปลายทาง (ปกติวางข้างต้นฉบับ)
 #>
@@ -18,7 +19,7 @@ param(
     [ValidateRange(0, 1000)][double]$SizeGB = 0,
     [switch]$Cpu, [switch]$Force, [switch]$Sample,
     [ValidateSet(0, 1440, 1080)][int]$Lines = 0,
-    [string]$Audio = '',
+    [string]$Audio = '', [string]$Subs = '',
     [string]$OutDir,
     [string]$StatusDir  # ให้หน้าต่างโปรแกรมอ่านความคืบหน้าและผล
 )
@@ -98,24 +99,36 @@ function Get-EncodeOptions($rate) {
         @('-rc-lookahead', '32', '-spatial-aq', '1', '-temporal-aq', '1', '-profile:v', 'main10') + $split
 }
 
-# แทร็กเสียงที่จะเก็บตาม -Audio
-function Select-AudioTracks($info) {
-    if (-not $Audio) { return $info.AudioTracks }
+# เลขแทร็กที่จะเก็บตาม -Audio หรือ -Subs ($text) ไม่ระบุ = ทุกแทร็ก
+function Select-Tracks($tracks, $text, $noun) {
+    $valid = @($tracks | ForEach-Object { "$($_.Number)" })
+    if (-not $text) { return [int[]]$valid }
     # รับช่องว่างด้วย เพราะ -Audio 1,2 ที่ไม่ใส่เครื่องหมายคำพูดจะมาเป็น "1 2"
-    $asked = @($Audio -split '[,\s]+' | Where-Object { $_ })
-    $valid = @($info.AudioTracks | ForEach-Object { "$($_.Number)" })
-    if (-not $asked -or @($asked | Where-Object { $valid -notcontains $_ })) { throw "เลขแทร็กเสียงไม่ถูกต้อง: -Audio $Audio (ไฟล์นี้มีเสียง $($valid.Count) แทร็ก)" }
-    $info.AudioTracks | Where-Object { $asked -contains "$($_.Number)" }
+    $asked = @($text -split '[,\s]+' | Where-Object { $_ })
+    if (-not $asked -or @($asked | Where-Object { $valid -notcontains $_ })) { throw "เลขแทร็ก${noun}ไม่ถูกต้อง: $text (ไฟล์นี้มี$noun $($valid.Count) แทร็ก)" }
+    [int[]]@($valid | Where-Object { $asked -contains $_ })
+}
+# 1,2,3,5 เป็น 1-3+5 หนังที่มีซับหลายสิบแทร็กจะได้ไม่ทำให้ชื่อไฟล์ยาวเกินที่ Windows รับได้
+function Get-NumberTag($numbers) {
+    if (-not $numbers) { return '0' }
+    $runs = @(); $from = $last = $numbers[0]
+    foreach ($n in @($numbers | Select-Object -Skip 1) + 0) {
+        if ($n -eq $last + 1) { $last = $n; continue }
+        $runs += $(if ($from -eq $last) { "$from" } else { "$from-$last" })
+        $from = $last = $n
+    }
+    $runs -join '+'
 }
 
 # ที่อยู่ไฟล์ปลายทาง (ไม่รวม .mkv); ชื่อตัวอย่างบอกค่าที่ใช้ ค่าต่างกันจึงไม่ทับกัน
-function Get-OutputBase($file, $info, $kept, $target) {
+function Get-OutputBase($file, $info, $keep, $target) {
     $folder = if ($OutDir) { (New-Item -ItemType Directory -Force $OutDir).FullName } else { $file.DirectoryName }
     $tag = ''
     if ($Sample) {
         $tag = if ($SizeGB) { ".sample-${SizeGB}GB" } else { ".sample-q$Quality" }
         if ($target.Scaled) { $tag += "-${Lines}p" }
-        if ($kept.Count -lt $info.AudioTracks.Count) { $tag += '-a' + (($kept | ForEach-Object { $_.Number }) -join '+') }
+        if ($keep.Audio.Count -lt $info.AudioTracks.Count) { $tag += '-a' + (Get-NumberTag $keep.Audio) }
+        if ($keep.Sub.Count -lt $info.SubtitleTracks.Count) { $tag += '-s' + (Get-NumberTag $keep.Sub) }
     }
     elseif ($target.Scaled) { $tag = ".${Lines}p" }
     Join-Path $folder "$($file.BaseName)$tag.h265"
@@ -141,29 +154,31 @@ function Get-PictureOptions($info, $target, $rate) {
     @{ Decode = $decode; Encode = $filter + (Get-EncodeOptions $rate) + $format }
 }
 
-function Get-FfmpegArguments($file, $info, $kept, $target, $cut, $rate, $partial) {
+function Get-FfmpegArguments($file, $info, $keep, $target, $cut, $rate, $partial) {
     $default = @(); $trim = @()
     $picture = Get-PictureOptions $info $target $rate
     # เสียงกับซับที่คัดลอกจะเริ่มจากคีย์เฟรมก่อนหน้า ซึ่งห่างได้เกิน 10 วินาที ต้องสั่งให้ตัดส่วนก่อนจุดเริ่มทิ้ง
     # ซับที่แปลงเป็น srt ไม่ฟัง -copypriorss จึงต้องกรองเอง
     if ($cut) { $trim = '-copypriorss', '0', '-bsf:s', 'noise=drop=lt(pts\,0)' }
-    $maps = @($kept | ForEach-Object { '-map'; "0:a:$($_.Number - 1)" })
-    if ($kept -and -not ($kept | Where-Object { $_.Default })) { $default = '-disposition:a:0', 'default' }
-    # ซับแบบ mp4 ใส่ใน mkv ตรงๆ ไม่ได้ ต้องแปลงเป็น srt
-    $subs = @(for ($i = 0; $i -lt $info.SubtitleCodecs.Count; $i++) { if ($info.SubtitleCodecs[$i] -eq 'mov_text') { "-c:s:$i"; 'srt' } })
+    $maps = @(foreach ($n in $keep.Audio) { '-map'; "0:a:$($n - 1)" }) + @(foreach ($n in $keep.Sub) { '-map'; "0:s:$($n - 1)" })
+    # ไฟล์แนบคือฟอนต์ของซับ ไม่มีซับเหลือก็ไม่ต้องใช้
+    if ($keep.Sub -or -not $info.SubtitleTracks) { $maps += '-map', '0:t?' }
+    if ($keep.Audio -and -not ($info.AudioTracks | Where-Object { $_.Default -and $keep.Audio -contains $_.Number })) { $default = '-disposition:a:0', 'default' }
+    # ซับแบบ mp4 ใส่ใน mkv ตรงๆ ไม่ได้ ต้องแปลงเป็น srt; $i = ลำดับในไฟล์ใหม่
+    $subs = @(for ($i = 0; $i -lt $keep.Sub.Count; $i++) { if ($info.SubtitleTracks[$keep.Sub[$i] - 1].CodecName -eq 'mov_text') { "-c:s:$i"; 'srt' } })
     $report = if ($StatusDir) { '-nostats', '-progress', (Join-Path $StatusDir 'progress.txt') } else { , '-stats' }
     @('-hide_banner', '-v', 'error', '-y') + $report + $picture.Decode + $cut + @('-i', $file.FullName, '-map', '0:V') + $maps +
-        @('-map', '0:s?', '-map', '0:t?', '-c', 'copy') + $picture.Encode + $subs + $default + $trim +
+        @('-c', 'copy') + $picture.Encode + $subs + $default + $trim +
         @('-fps_mode', 'passthrough', $partial)
 }
 
 # ข้อความบอกว่าไฟล์ที่ได้ผิดจากที่ตั้งใจตรงไหน หรือ $null ถ้าแทร็ก ขนาดภาพ และความยาวถูกต้อง
-function Get-OutputProblem($partial, $info, $kept, $target, $length) {
+function Get-OutputProblem($partial, $info, $keep, $target, $length) {
     $done = Read-Video $partial
     if (-not $done) { return "อ่านไฟล์ที่ได้ไม่ออก (ffprobe รหัส $LASTEXITCODE)" }
-    $got = "วิดีโอ $($done.Pictures) เสียง $($done.AudioTracks.Count) ซับ $($done.SubtitleCodecs.Count)"
-    $want = "วิดีโอ $($info.Pictures) เสียง $($kept.Count) ซับ $($info.SubtitleCodecs.Count)"
-    if ($got -ne $want) { return "แทร็กไม่ครบ: $got จาก $want" }
+    $got = "วิดีโอ $($done.Pictures) เสียง $($done.AudioTracks.Count) ซับ $($done.SubtitleTracks.Count)"
+    $want = "วิดีโอ $($info.Pictures) เสียง $($keep.Audio.Count) ซับ $($keep.Sub.Count)"
+    if ($got -ne $want) { return "แทร็กไม่ตรง: ได้ $got ต้องเป็น $want" }
     if ($done.Width -ne $target.Width -or $done.Height -ne $target.Height) { return "ขนาดภาพผิด: $($done.Width)x$($done.Height) ต้องเป็น $($target.Width)x$($target.Height)" }
     $end = Get-PictureEnd $partial $done
     if ($null -eq $end) { return "อ่านความยาวภาพของไฟล์ที่ได้ไม่ออก (ffprobe รหัส $LASTEXITCODE)" }
@@ -171,10 +186,10 @@ function Get-OutputProblem($partial, $info, $kept, $target, $length) {
     if ($off -gt 2) { return 'ความยาวภาพต่างจากต้นฉบับ {0:n1} วินาที' -f $off }
 }
 # เคยเจอ ffprobe อ่านไฟล์ที่ดีอยู่ไม่ออกชั่วคราว จึงตรวจซ้ำก่อนทิ้งไฟล์ที่อาจแปลงมานาน
-function Assert-Output($partial, $info, $kept, $target, $length) {
+function Assert-Output($partial, $info, $keep, $target, $length) {
     foreach ($wait in 0, 1, 3, 6) {
         Start-Sleep -Seconds $wait
-        $problem = Get-OutputProblem $partial $info $kept $target $length
+        $problem = Get-OutputProblem $partial $info $keep $target $length
         if (-not $problem) { return }
     }
     throw $problem
@@ -185,9 +200,9 @@ function Convert-File($file) {
     $info = Read-Video $file.FullName
     if (-not $info) { throw 'อ่านไม่ได้ หรือไม่มีวิดีโอ' }
     if ($info.Warning -and -not $Force) { return @{ skipped = $true; message = "ข้าม: $($info.Warning) (ใส่ -Force ถ้าต้องการแปลง)" } }
-    $kept = @(Select-AudioTracks $info)
+    $keep = @{ Audio = @(Select-Tracks $info.AudioTracks $Audio 'เสียง'); Sub = @(if ($Subs -ne 'none') { Select-Tracks $info.SubtitleTracks $Subs 'ซับ' }) }
     $target = Get-TargetSize $info $Lines
-    $base = Get-OutputBase $file $info $kept $target
+    $base = Get-OutputBase $file $info $keep $target
     $out = "$base.mkv"; $partial = "$base.partial.mkv"
     $length = $info.Seconds; $seek = @(); $limit = @()
     if ($Sample -and $length -gt $sampleSeconds) {
@@ -200,26 +215,26 @@ function Convert-File($file) {
     if ($ready -and -not $Sample) { return @{ skipped = $true; out = $out; message = "มีไฟล์ปลายทางแล้ว ข้าม: $out" } }
     $rate = 0
     if ($SizeGB) {
-        $rate = [int64]($encoderMargin * (Get-PictureRate $info (Measure-Tracks $file.FullName $info) @($kept | ForEach-Object { $_.Number }) $SizeGB))
+        $rate = [int64]($encoderMargin * (Get-PictureRate $info (Measure-Tracks $file.FullName $info) $keep $SizeGB))
         if ($rate -lt 500000) { throw "$SizeGB GB เล็กเกินไปสำหรับวิดีโอนี้" }
     }
     if (-not $ready) {
         Assert-FreeSpace (Split-Path $out) ($(if ($SizeGB) { $SizeGB * 1e9 } else { $file.Length }) * $length / $info.Seconds)
-        $ffargs = Get-FfmpegArguments $file $info $kept $target ($seek + $limit) $rate $partial
+        $ffargs = Get-FfmpegArguments $file $info $keep $target ($seek + $limit) $rate $partial
         Write-Status 'job.json' @{ frames = $length * $info.Fps; partial = $partial }
         try {
             & $ffmpeg @ffargs | Out-Host
             if ($LASTEXITCODE -ne 0) { throw 'ffmpeg ทำงานไม่สำเร็จ' }
             $pictureLength = if ($seek) { $length } else { Get-PictureEnd $file.FullName $info }
             if ($null -eq $pictureLength) { $pictureLength = $length }
-            Assert-Output $partial $info $kept $target $pictureLength
+            Assert-Output $partial $info $keep $target $pictureLength
             Move-Item -LiteralPath $partial -Destination $out
         }
         finally { if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial } }
     }
 
     $size = (Get-Item -LiteralPath $out).Length
-    $result = @{ out = $out; old = $file.Length; new = $size; score = $null; worst = $null; worstAt = $null; spots = 0; image = $false; sample = [bool]$Sample; width = $target.Width; height = $target.Height; audio = $kept.Count }
+    $result = @{ out = $out; old = $file.Length; new = $size; score = $null; worst = $null; worstAt = $null; spots = 0; image = $false; sample = [bool]$Sample; width = $target.Width; height = $target.Height; audio = $keep.Audio.Count; subs = $keep.Sub.Count }
     if ($Sample) {
         $result.new = $size / $length * $info.Seconds
         $quality = Measure-Quality $file $info $target $rate

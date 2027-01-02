@@ -25,6 +25,10 @@ function Get-AudioCodec($stream) {
     switch -Wildcard ($stream.codec_name) { 'eac3' { 'E-AC3' } 'truehd' { 'TrueHD' } 'opus' { 'Opus' } 'vorbis' { 'Vorbis' } 'pcm*' { 'PCM' } default { "$_".ToUpper() } }
 }
 
+function Get-SubtitleCodec($name) {
+    switch ($name) { 'subrip' { 'SRT' } 'mov_text' { 'ข้อความ mp4' } 'hdmv_pgs_subtitle' { 'PGS' } 'dvd_subtitle' { 'VobSub' } default { "$_".ToUpper() } }
+}
+
 # ข้อมูลวิดีโอที่ต้องใช้ หรือ $null ถ้าอ่านไม่ได้/ไม่มีภาพ
 function Read-Video($file) {
     $json = & $ffprobe -v quiet -show_streams -show_format -of json $file
@@ -38,7 +42,7 @@ function Read-Video($file) {
     $subs = @($media.streams | Where-Object { $_.codec_type -eq 'subtitle' })
     # ffmpeg หมุนภาพให้เองตอนแปลง ขนาดจึงต้องนับตามด้านที่แสดงจริง
     $turned = $main.side_data_list | Where-Object { [math]::Abs([int]$_.rotation) % 180 -eq 90 }
-    $number = 0
+    $number = 0; $subNumber = 0
     $notes = @()
     $codec = switch ($main.codec_name) { 'hevc' { 'H.265' } 'h264' { 'H.264' } default { $_.ToUpper() } }
     if ($main.codec_name -in 'hevc', 'av1') { $notes += "เป็น $codec อยู่แล้ว" }
@@ -52,8 +56,15 @@ function Read-Video($file) {
         CodecName = $main.codec_name; Codec = $codec; PixelFormat = $main.pix_fmt
         Hdr = $main.color_transfer -in 'smpte2084', 'arib-std-b67'
         Warning = $notes -join ' / '
-        SubtitleCodecs = @($subs | ForEach-Object { $_.codec_name })
-        SubtitleIndexes = @($subs | ForEach-Object { [int]$_.index })
+        SubtitleTracks = @($subs | ForEach-Object {
+                $subNumber++
+                [pscustomobject]@{
+                    Number = $subNumber; Index = [int]$_.index
+                    Language = "$($_.tags.language)"; Title = "$($_.tags.title)"
+                    CodecName = $_.codec_name; Codec = Get-SubtitleCodec $_.codec_name
+                    Default = $_.disposition.default -eq 1; Forced = $_.disposition.forced -eq 1
+                }
+            })
         OtherIndexes = @($media.streams | Where-Object { $_.codec_type -ne 'video' } | ForEach-Object { [int]$_.index })
         Pictures = $pictures.Count
         AudioTracks = @($audio | ForEach-Object {
@@ -100,17 +111,17 @@ function Measure-Tracks($file, $info) {
     $rates
 }
 
-# บิตต่อวินาทีของเสียงที่เก็บ (เลขแทร็กใน $numbers) รวมกับซับ
-function Get-KeptRate($info, $rates, $numbers) {
+# บิตต่อวินาทีของเสียงและซับที่เก็บ $keep = @{ Audio = เลขแทร็กเสียง; Sub = เลขแทร็กซับ }
+function Get-KeptRate($info, $rates, $keep) {
     $sum = 0.0
-    foreach ($t in $info.AudioTracks) { if ($numbers -contains $t.Number) { $sum += $rates[$t.Index] } }
-    foreach ($i in $info.SubtitleIndexes) { $sum += $rates[$i] }
+    foreach ($t in $info.AudioTracks) { if ($keep.Audio -contains $t.Number) { $sum += $rates[$t.Index] } }
+    foreach ($t in $info.SubtitleTracks) { if ($keep.Sub -contains $t.Number) { $sum += $rates[$t.Index] } }
     $sum
 }
 
 # บิตต่อวินาทีที่เหลือให้ภาพ เมื่อทั้งไฟล์ต้องมีขนาด $gb
-function Get-PictureRate($info, $rates, $numbers, [double]$gb) {
-    $gb * 1e9 * 8 / $info.Seconds - (Get-KeptRate $info $rates $numbers)
+function Get-PictureRate($info, $rates, $keep, [double]$gb) {
+    $gb * 1e9 * 8 / $info.Seconds - (Get-KeptRate $info $rates $keep)
 }
 
 # ความละเอียดที่เลือกได้ เรียงจากใหญ่ไปเล็ก; Lines = ด้านสั้นของกรอบ 16:9, 0 = ไม่ย่อ
